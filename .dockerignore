@@ -1,0 +1,23 @@
+**/node_modules
+**/dist
+**/build
+.git
+.gitignore
+**/.env
+**/.env.*
+**/*.md
+docs/
+data/
+*.db
+*.log
+.DS_Store
+# Скомпилированные корневые бинарники/карты `bun build` — не нужны в build-контексте.
+app
+raylay
+app.map
+artifacts/
+.agents/
+.codebase-memory/
+.opencode/
+.remember/
+.superpowers/

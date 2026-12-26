@@ -1,0 +1,65 @@
+version: '3.9'
+
+services:
+  coturn:
+    image: coturn/coturn:4.6.3
+    command:
+      - -n
+      - --log-file=stdout
+      - --realm=${TURN_REALM:?set TURN_REALM}
+      - --use-auth-secret
+      - --static-auth-secret=${TURN_SHARED_SECRET:?set TURN_SHARED_SECRET}
+      - --fingerprint
+      - --lt-cred-mech
+      - --no-cli
+      - --min-port=49160
+      - --max-port=49200
+      - --cert=/certs/${TURN_TLS_CERT_FILE:?set TURN_TLS_CERT_FILE}
+      - --pkey=/certs/${TURN_TLS_KEY_FILE:?set TURN_TLS_KEY_FILE}
+    ports:
+      - '3478:3478/udp'
+      - '3478:3478/tcp'
+      - '5349:5349/tcp'
+      - '49160-49200:49160-49200/udp'
+    volumes:
+      - ${TURN_TLS_CERTS_DIR:?set TURN_TLS_CERTS_DIR}:/certs:ro
+    restart: unless-stopped
+
+  raylay:
+    # Or use the prebuilt image: image: ghcr.io/raylay-io/raylay:latest
+    build:
+      context: .
+    ports:
+      - '3801:3801'
+      - '3802:3802'
+    environment:
+      - HTTP_PORT=3801
+      - WS_PORT=3802
+      - HOST=0.0.0.0
+      - STORAGE_BACKEND=sqlite
+      - SQLITE_PATH=/app/data/raylay.db
+      - LOG_LEVEL=info
+      - CORS_ORIGINS=*
+      - ROOM_MAX_PEERS=11
+      - ROOM_MAX_AGE_MS=3600000
+      - ROOM_EMPTY_IDLE_MS=600000
+      - WS_MAX_MESSAGE_SIZE=65536
+      - WS_AUTH_TIMEOUT_MS=10000
+      - RATE_LIMIT_PER_SEC=50
+      - TURN_URLS=${TURN_URLS:?set TURN_URLS}
+      - TURN_SHARED_SECRET=${TURN_SHARED_SECRET:?set TURN_SHARED_SECRET}
+      - TURN_CREDENTIAL_TTL_SECONDS=${TURN_CREDENTIAL_TTL_SECONDS:-3600}
+    volumes:
+      - raylay-data:/app/data
+    restart: unless-stopped
+    depends_on:
+      - coturn
+    healthcheck:
+      test: ['CMD', 'wget', '--no-verbose', '--tries=1', '--spider', 'http://localhost:3801/healthz']
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
+volumes:
+  raylay-data:

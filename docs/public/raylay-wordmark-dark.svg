@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 276 80" fill="#F2F5F7" role="img" aria-label="Raylay">
+  <title>Raylay</title>
+  <path fill-rule="evenodd" d="M6 60V4H11.66667L19 15H26.5L19.16667 4H35A20 20 0 0 1 44.30307 41.7046L56.5 60H41.5L30.83333 44H19V60Z"/>
+  <path fill="#169DFF" d="M19 15H35A9 9 0 0 1 35 33H19Z"/>
+  <path fill="#72D7FF" d="M19 15L31 33H19Z"/>
+  <path fill="#2459EE" d="M26.5 15H35A9 9 0 0 1 38.12636 32.43954Z"/>
+  <path fill-rule="evenodd" transform="translate(61.4)" d="M31 22V18H44V60H31V56A19.5 22 0 1 1 31 22ZM31 39a9.75 10.5 0 1 0-19.5 0a9.75 10.5 0 1 0 19.5 0Z"/>
+  <path transform="translate(108)" d="M0 18H13.5L23 44L32.5 18H46L24 76H10.5L17.1 58.5Z"/>
+  <path d="M156.7 4H169.7V60H156.7Z"/>
+  <path fill-rule="evenodd" transform="translate(176)" d="M31 22V18H44V60H31V56A19.5 22 0 1 1 31 22ZM31 39a9.75 10.5 0 1 0-19.5 0a9.75 10.5 0 1 0 19.5 0Z"/>
+  <path transform="translate(222.6)" d="M0 18H13.5L23 44L32.5 18H46L24 76H10.5L17.1 58.5Z"/>
+</svg>

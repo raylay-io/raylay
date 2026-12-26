@@ -1,0 +1,39 @@
+name: Bug report
+description: Report broken behavior, a regression, or an unexpected error
+labels: ["bug"]
+body:
+  - type: dropdown
+    id: area
+    attributes:
+      label: Affected area
+      options:
+        - Core server (src/)
+        - Client SDK (@raylay-io/client)
+        - SFU (sfu/)
+        - Room validation and preview
+        - Examples / Docs
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Describe the expected behavior and what actually happened.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Start server with ...
+        2. Join room with ...
+        3. Observe ...
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: Environment
+      description: OS, Bun version, browser version, deployment mode (EdgeMesh / LAN / self-hosted)
+      placeholder: macOS 15, Bun 1.4.x, Chrome 135, self-hosted

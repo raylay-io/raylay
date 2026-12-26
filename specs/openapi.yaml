@@ -1,0 +1,1020 @@
+openapi: 3.0.0
+info:
+  title: Raylay Server
+  version: 0.1.0
+  description: |
+    Self-hosted realtime room server — WebSocket signaling, room state, presence, relay, TURN credentials, and optional SFU.
+    
+    ## Quick Start
+    1. Create a room via `POST /create-room`
+    2. Connect via WebSocket at `ws://host:3802`
+    3. Authenticate with your token
+    4. Exchange messages in real-time
+    
+    ## API Key
+    When the server is started with `API_KEY` set, all room-management
+    endpoints require authentication via `x-api-key` header or
+    `Authorization: Bearer <key>`. Health check (`/healthz`) and
+    Swagger UI (`/docs`) are always public.
+    
+    ## Swagger UI
+    Interactive docs available at `GET /docs`
+  contact:
+    name: Raylay Team
+  license:
+    name: MIT
+
+servers:
+  - url: http://localhost:3801
+    description: Local development (HTTP API)
+  - url: ws://localhost:3802
+    description: Local development (WebSocket)
+
+tags:
+  - name: Rooms
+    description: Room creation, listing, and management
+  - name: Presence
+    description: Peer presence tracking (cursors, status)
+  - name: Webhooks
+    description: Event notifications to external URLs
+  - name: WebSocket
+    description: Real-time WebSocket signaling protocol
+  - name: System
+    description: Health, stats, and documentation
+
+paths:
+  # ── System ──────────────────────────────────────────────────────────────
+
+  /healthz:
+    get:
+      summary: Health check
+      operationId: healthCheck
+      tags: [System]
+      responses:
+        '200':
+          description: Server is healthy
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status:
+                    type: string
+                    example: ok
+                  uptime:
+                    type: number
+                    description: Seconds since server start
+
+  /stats:
+    get:
+      summary: Server statistics
+      operationId: getStats
+      tags: [System]
+      responses:
+        '200':
+          description: Current server stats
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  totalRooms:
+                    type: integer
+                  activeRooms:
+                    type: integer
+                    description: Rooms with at least 1 peer
+                  totalPeers:
+                    type: integer
+                  uptime:
+                    type: number
+                  memoryUsage:
+                    type: object
+                    properties:
+                      rss:
+                        type: integer
+                      heapUsed:
+                        type: integer
+                      heapTotal:
+                        type: integer
+
+  /api-docs:
+    get:
+      summary: OpenAPI specification (JSON)
+      operationId: getOpenApiSpec
+      tags: [System]
+      responses:
+        '200':
+          description: Full OpenAPI 3.0 specification
+          content:
+            application/json:
+              schema:
+                type: object
+
+  /docs:
+    get:
+      summary: Swagger UI
+      operationId: swaggerUI
+      tags: [System]
+      responses:
+        '200':
+          description: Interactive Swagger UI HTML page
+          content:
+            text/html:
+              schema:
+                type: string
+
+  # ── Room Management ─────────────────────────────────────────────────────
+
+  /create-room:
+    post:
+      summary: Create a new room
+      operationId: createRoom
+      tags: [Rooms]
+      security:
+        - ApiKeyHeader: []
+        - BearerAuth: []
+        - {} # open mode (no API_KEY set)
+      description: |
+        Creates a room and returns authentication tokens.
+        - **accessToken**: For regular clients
+        - **hostToken**: For the session host (special privileges)
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                mode:
+                  type: string
+                  enum: [broadcast, controller, edge]
+                  default: broadcast
+                  description: |
+                    - **broadcast**: Any peer can relay messages
+                    - **controller**: Only host can relay
+                    - **edge**: Server acts as signaling only; data flows via WebRTC data channels
+                relayEnabled:
+                  type: boolean
+                  default: true
+                  description: Enable server relay fallback for remote clients
+            examples:
+              default:
+                value: {}
+              controller:
+                value:
+                  mode: controller
+                  relayEnabled: true
+              edge:
+                value:
+                  mode: edge
+      responses:
+        '200':
+          description: Room created
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CreateRoomResponse'
+        '400':
+          description: Invalid input
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '401':
+          description: Invalid or missing API key (when API_KEY is set)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /rooms:
+    get:
+      summary: List all rooms
+      operationId: listRooms
+      tags: [Rooms]
+      responses:
+        '200':
+          description: Array of rooms
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/RoomSummary'
+
+  /rooms/{id}:
+    get:
+      summary: Get room details
+      operationId: getRoom
+      tags: [Rooms]
+      parameters:
+        - $ref: '#/components/parameters/RoomId'
+      responses:
+        '200':
+          description: Room details with peers
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RoomDetail'
+        '404':
+          description: Room not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+    delete:
+      summary: Delete a room
+      operationId: deleteRoom
+      tags: [Rooms]
+      parameters:
+        - $ref: '#/components/parameters/RoomId'
+      responses:
+        '200':
+          description: Room deleted
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  success:
+                    type: boolean
+                  roomId:
+                    type: string
+        '404':
+          description: Room not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /rooms/{id}/peers:
+    get:
+      summary: List peers in a room
+      operationId: getRoomPeers
+      tags: [Rooms]
+      parameters:
+        - $ref: '#/components/parameters/RoomId'
+      responses:
+        '200':
+          description: Array of connected peers
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/PeerInfo'
+        '404':
+          description: Room not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /rooms/{id}/request/{path}:
+    get:
+      summary: Per-room HTTP handler (onRequest hook)
+      operationId: roomRequestGet
+      tags: [Rooms]
+      description: |
+        Delegates HTTP request to the room's `onRequest` handler (if registered).
+        Similar to PartyKit's `onRequest`. Supports GET, POST, PUT, PATCH, DELETE.
+      parameters:
+        - $ref: '#/components/parameters/RoomId'
+        - name: path
+          in: path
+          required: true
+          schema:
+            type: string
+          description: Sub-path passed to the handler
+      responses:
+        '200':
+          description: Handler response (format depends on implementation)
+        '404':
+          description: Room not found
+        '501':
+          description: No onRequest handler registered for this room
+
+    post:
+      summary: Per-room HTTP handler (POST)
+      operationId: roomRequestPost
+      tags: [Rooms]
+      parameters:
+        - $ref: '#/components/parameters/RoomId'
+        - name: path
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+      responses:
+        '200':
+          description: Handler response
+        '404':
+          description: Room not found
+        '501':
+          description: No onRequest handler
+
+  /resolve-token:
+    post:
+      summary: Resolve a room token into room metadata and role
+      operationId: resolveToken
+      tags: [Rooms]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [token]
+              properties:
+                token:
+                  type: string
+      responses:
+        '200':
+          description: Resolved room descriptor and role
+        '404':
+          description: Unknown token
+
+  /turn-credentials:
+    post:
+      summary: Mint short-lived coturn ICE credentials for a room token
+      operationId: turnCredentials
+      tags: [Rooms]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [token]
+              properties:
+                token:
+                  type: string
+      responses:
+        '200':
+          description: Ephemeral iceServers and TTL
+        '401':
+          description: Invalid room token
+        '503':
+          description: TURN is not configured on this server
+
+  /rooms/{id}/permissions:
+    get:
+      summary: Get effective permissions for the caller's room token
+      operationId: getRoomPermissions
+      tags: [Rooms]
+      parameters:
+        - $ref: '#/components/parameters/RoomId'
+      responses:
+        '200':
+          description: Role and permissions list
+        '401':
+          description: Missing or invalid room token
+        '404':
+          description: Room not found
+
+  /rooms/{id}/peers/{peerId}/role:
+    post:
+      summary: Update a peer's role and push live role-updated over WebSocket
+      operationId: setPeerRole
+      tags: [Rooms]
+      parameters:
+        - $ref: '#/components/parameters/RoomId'
+        - name: peerId
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [role]
+              properties:
+                role:
+                  type: string
+                  enum: [cohost, client, viewer]
+      responses:
+        '200':
+          description: Updated role and permissions
+        '401':
+          description: Host or admin authorization required
+        '404':
+          description: Room or peer not found
+
+  /rooms/{id}/audit:
+    get:
+      summary: Read room audit events
+      operationId: getRoomAudit
+      tags: [Rooms]
+      parameters:
+        - $ref: '#/components/parameters/RoomId'
+      responses:
+        '200':
+          description: Room audit trail
+        '401':
+          description: Host or admin authorization required
+        '404':
+          description: Room not found
+
+  /rooms/{id}/snapshot:
+    get:
+      summary: Get stored room snapshots
+      operationId: getRoomSnapshot
+      tags: [Rooms]
+      parameters:
+        - $ref: '#/components/parameters/RoomId'
+      responses:
+        '200':
+          description: Stored snapshots
+        '404':
+          description: Room not found
+    post:
+      summary: Save a room state snapshot
+      operationId: createRoomSnapshot
+      tags: [Rooms]
+      parameters:
+        - $ref: '#/components/parameters/RoomId'
+      responses:
+        '200':
+          description: Snapshot saved
+        '404':
+          description: Room not found
+
+  /admin/events:
+    get:
+      summary: Admin Server-Sent Events stream
+      operationId: adminEvents
+      tags: [System]
+      responses:
+        '200':
+          description: text/event-stream
+
+  /admin/rooms/{id}/peers/{peerId}/kick:
+    post:
+      summary: Kick a peer from a room and close their live WS and SFU sockets
+      operationId: kickPeer
+      tags: [Rooms]
+      parameters:
+        - $ref: '#/components/parameters/RoomId'
+        - name: peerId
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Peer kicked
+        '401':
+          description: Host or admin authorization required
+        '404':
+          description: Room or peer not found
+
+  /info:
+    get:
+      summary: Server version, mode, limits, and enabled features
+      operationId: serverInfo
+      tags: [System]
+      responses:
+        '200':
+          description: Server metadata
+
+  /metrics:
+    get:
+      summary: Prometheus-compatible server metrics
+      operationId: serverMetrics
+      tags: [System]
+      responses:
+        '200':
+          description: Metrics snapshot
+
+components:
+  securitySchemes:
+    ApiKeyHeader:
+      type: apiKey
+      in: header
+      name: x-api-key
+      description: API key passed in x-api-key header
+    BearerAuth:
+      type: http
+      scheme: bearer
+      description: API key passed as Bearer token in Authorization header
+
+  parameters:
+    RoomId:
+      name: id
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+      description: Room identifier
+
+  schemas:
+    # ── HTTP Responses ────────────────────────────────────────────────────
+
+    ErrorResponse:
+      type: object
+      required: [error, message]
+      properties:
+        error:
+          type: string
+        message:
+          type: string
+
+    CreateRoomResponse:
+      type: object
+      required: [roomId, accessToken, hostToken, mode, relayEnabled]
+      properties:
+        roomId:
+          type: string
+          format: uuid
+        accessToken:
+          type: string
+        hostToken:
+          type: string
+        mode:
+          type: string
+          enum: [broadcast, controller, edge]
+        relayEnabled:
+          type: boolean
+
+    RoomSummary:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+        mode:
+          type: string
+          enum: [broadcast, controller, edge]
+        relayEnabled:
+          type: boolean
+        peerCount:
+          type: integer
+        hostId:
+          type: string
+        createdAt:
+          type: number
+        updatedAt:
+          type: number
+
+    RoomDetail:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+        mode:
+          type: string
+        relayEnabled:
+          type: boolean
+        hostId:
+          type: string
+        state:
+          type: object
+          description: Room shared state
+        peers:
+          type: array
+          items:
+            $ref: '#/components/schemas/PeerInfo'
+        peerCount:
+          type: integer
+        createdAt:
+          type: number
+        updatedAt:
+          type: number
+
+    PeerInfo:
+      type: object
+      properties:
+        peerId:
+          type: string
+          format: uuid
+        role:
+          type: string
+          enum: [host, client]
+        connectionType:
+          type: string
+          enum: [webrtc, relay]
+        networkLocation:
+          type: string
+          enum: [local, remote, unknown]
+        lastSeen:
+          type: number
+
+    # ── WebSocket Messages ────────────────────────────────────────────────
+
+    AuthMessage:
+      type: object
+      required: [type, roomId, token]
+      properties:
+        type:
+          type: string
+          enum: [auth]
+        roomId:
+          type: string
+          format: uuid
+        token:
+          type: string
+          description: accessToken or hostToken from /create-room
+        peerId:
+          type: string
+          description: Optional — for reconnection with same peerId
+      description: First message after WS connect. Must authenticate within 10s.
+
+    AuthenticatedMessage:
+      type: object
+      required: [type, peerId, role, roomId, isReconnect]
+      properties:
+        type:
+          type: string
+          enum: [authenticated]
+        peerId:
+          type: string
+          format: uuid
+        role:
+          type: string
+          enum: [host, client]
+        roomId:
+          type: string
+          format: uuid
+        isReconnect:
+          type: boolean
+        connectionType:
+          type: string
+          enum: [webrtc, relay]
+        networkLocation:
+          type: string
+          enum: [local, remote, unknown]
+      description: Server response after successful auth.
+
+    SignalingMessage:
+      type: object
+      required: [type, to]
+      properties:
+        type:
+          type: string
+          enum: [offer, answer, ice, reconnect]
+        from:
+          type: string
+          format: uuid
+        to:
+          type: string
+          format: uuid
+        payload:
+          type: object
+      description: WebRTC signaling (SDP offer/answer, ICE candidates).
+
+    RelayMessage:
+      type: object
+      required: [type, target, payload]
+      properties:
+        type:
+          type: string
+          enum: [relay]
+        target:
+          oneOf:
+            - type: string
+              format: uuid
+            - type: string
+              enum: [all, host]
+        payload:
+          type: object
+        reliable:
+          type: boolean
+          default: true
+      description: Send data to all/host/specific peer. `from` is auto-populated by server.
+
+    BroadcastMessage:
+      type: object
+      required: [type, payload]
+      properties:
+        type:
+          type: string
+          enum: [broadcast]
+        payload:
+          type: object
+      description: Host-only broadcast to all clients.
+
+    DataMessage:
+      type: object
+      required: [type, to, data]
+      properties:
+        type:
+          type: string
+          enum: [message]
+        to:
+          type: string
+          format: uuid
+        data:
+          type: object
+      description: Generic peer-to-peer data message.
+
+    SetRoomStateMessage:
+      type: object
+      required: [type, token, state]
+      properties:
+        type:
+          type: string
+          enum: [set-room-state]
+        token:
+          type: string
+          description: Host token for authorization
+        state:
+          type: object
+      description: Host-only — update room state, broadcast to all peers.
+
+    RoomStateMessage:
+      type: object
+      required: [type, state]
+      properties:
+        type:
+          type: string
+          enum: [room-state]
+        state:
+          type: object
+      description: Server sends room state to newly connected peers.
+
+    GetPeersMessage:
+      type: object
+      required: [type]
+      properties:
+        type:
+          type: string
+          enum: [get-peers]
+      description: Request list of all connected peers. Server responds with peers-list.
+
+    PeersListMessage:
+      type: object
+      required: [type, peers]
+      properties:
+        type:
+          type: string
+          enum: [peers-list]
+        peers:
+          type: array
+          items:
+            $ref: '#/components/schemas/PeerInfo'
+
+    PeerConnectedMessage:
+      type: object
+      required: [type, peerId, role]
+      properties:
+        type:
+          type: string
+          enum: [peer_connected]
+        peerId:
+          type: string
+          format: uuid
+        role:
+          type: string
+          enum: [host, client]
+      description: Broadcast to all when a new peer joins.
+
+    PeerDisconnectedMessage:
+      type: object
+      required: [type, peerId]
+      properties:
+        type:
+          type: string
+          enum: [peer_disconnected]
+        peerId:
+          type: string
+          format: uuid
+      description: Broadcast when a peer disconnects.
+
+    SetConnectionStateMessage:
+      type: object
+      required: [type, state]
+      properties:
+        type:
+          type: string
+          enum: [set-connection-state]
+        state:
+          type: object
+        merge:
+          type: boolean
+          default: false
+          description: If true, merge with existing state instead of replacing.
+      description: Set per-connection state. Broadcasts peer-state-changed to room.
+
+    GetConnectionStateMessage:
+      type: object
+      required: [type]
+      properties:
+        type:
+          type: string
+          enum: [get-connection-state]
+        peerId:
+          type: string
+          description: Target peer (defaults to self)
+      description: Get per-connection state for any peer.
+
+    SetTagsMessage:
+      type: object
+      required: [type, tags]
+      properties:
+        type:
+          type: string
+          enum: [set-tags]
+        tags:
+          type: array
+          items:
+            type: string
+      description: Set tags on own connection for tagged routing.
+
+    TaggedRelayMessage:
+      type: object
+      required: [type, tags, payload]
+      properties:
+        type:
+          type: string
+          enum: [tagged-relay]
+        tags:
+          type: array
+          items:
+            type: string
+        match:
+          type: string
+          enum: [any, all]
+          default: any
+        payload:
+          type: object
+      description: Send message to peers matching specific tags.
+
+    UpdatePresenceMessage:
+      type: object
+      required: [type, data]
+      properties:
+        type:
+          type: string
+          enum: [update-presence]
+        data:
+          type: object
+          description: Partial presence data (merged with existing)
+          example:
+            cursor: { x: 150, y: 300 }
+            status: active
+            name: Alice
+      description: |
+        Update your presence data. Automatically broadcast to all peers.
+        Max size configurable via PRESENCE_MAX_SIZE (default 2KB).
+
+    GetPresenceMessage:
+      type: object
+      required: [type]
+      properties:
+        type:
+          type: string
+          enum: [get-presence]
+      description: Request presence for all peers. Server responds with presence-list.
+
+    PresenceUpdateMessage:
+      type: object
+      required: [type, peerId, data]
+      properties:
+        type:
+          type: string
+          enum: [presence-update]
+        peerId:
+          type: string
+          format: uuid
+        data:
+          type: object
+      description: Server broadcasts when a peer updates their presence.
+
+    PresenceListMessage:
+      type: object
+      required: [type, peers]
+      properties:
+        type:
+          type: string
+          enum: [presence-list]
+        peers:
+          type: array
+          items:
+            type: object
+            properties:
+              peerId:
+                type: string
+                format: uuid
+              data:
+                type: object
+
+    SetAlarmMessage:
+      type: object
+      required: [type, delayMs]
+      properties:
+        type:
+          type: string
+          enum: [set-alarm]
+        delayMs:
+          type: number
+          minimum: 0
+      description: |
+        Host-only. Schedule a one-shot alarm. Server invokes onAlarm hook after delay
+        and broadcasts alarm-fired to the room.
+
+    AlarmFiredMessage:
+      type: object
+      required: [type, roomId]
+      properties:
+        type:
+          type: string
+          enum: [alarm-fired]
+        roomId:
+          type: string
+          format: uuid
+      description: Server broadcasts when a scheduled alarm fires.
+
+    PingMessage:
+      type: object
+      required: [type]
+      properties:
+        type:
+          type: string
+          enum: [ping]
+        timestamp:
+          type: number
+      description: Ping for latency measurement.
+
+    PongMessage:
+      type: object
+      required: [type, latency]
+      properties:
+        type:
+          type: string
+          enum: [pong]
+        latency:
+          type: number
+      description: Server response to ping.
+
+    NetworkInfoMessage:
+      type: object
+      required: [type]
+      properties:
+        type:
+          type: string
+          enum: [network-info]
+        localIp:
+          type: string
+          format: ipv4
+        iceInfo:
+          type: object
+      description: Optional hint for network detection optimization.
+
+    ErrorMessage:
+      type: object
+      required: [type, reason]
+      properties:
+        type:
+          type: string
+          enum: [error]
+        reason:
+          type: string
+          enum:
+            - invalid_json
+            - invalid_auth_format
+            - invalid_token
+            - not_authenticated
+            - rate_limited
+            - peer_offline
+            - unknown_message_type
+            - not_authorized_for_broadcast
+            - not_authorized_for_relay
+            - not_authorized
+            - invalid_payload
+            - internal_error
+            - blocked_by_middleware
+            - connection_rejected
+            - presence_too_large
+            - auth_timeout
+            - edge_mode_no_relay
+        message:
+          type: string
+      description: Server error message.
+
+    WebhookPayload:
+      type: object
+      required: [event, timestamp, data]
+      properties:
+        event:
+          type: string
+          enum: [room.created, room.deleted, peer.joined, peer.left, alarm.fired]
+        timestamp:
+          type: number
+          description: Unix timestamp (ms)
+        data:
+          type: object
+      description: |
+        POST payload sent to WEBHOOK_URL on events.
+        Includes X-Webhook-Signature header (HMAC-SHA256) if WEBHOOK_SECRET is set.
+        Configure via WEBHOOK_URL, WEBHOOK_SECRET, WEBHOOK_TIMEOUT_MS env vars.

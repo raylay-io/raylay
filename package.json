@@ -1,0 +1,57 @@
+{
+  "name": "raylay",
+  "version": "0.1.0",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/raylay-io/raylay.git"
+  },
+  "type": "module",
+  "scripts": {
+    "prepare": "bun run build:client",
+    "build:client": "bun run --cwd client build",
+    "dev": "bun run --watch server/main.ts",
+    "build": "bun build --compile --minify --bytecode --sourcemap ./server/main.ts --outfile ./app",
+    "typecheck": "bun run typecheck:server && bun run typecheck:client && bun run typecheck:sfu",
+    "typecheck:server": "tsc --noEmit -p tsconfig.json",
+    "typecheck:client": "tsc --noEmit -p client/tsconfig.json",
+    "typecheck:sfu": "tsc --noEmit -p sfu/tsconfig.json",
+    "build:sfu": "bun run --cwd sfu build",
+    "test": "bun test",
+    "ci": "bun run lint && bun run typecheck && bun run check:core-agnostic && bun test && bun run build && bun run build:sfu && bun run docs:build",
+    "check:core-agnostic": "./scripts/check-core-agnostic.sh",
+    "lint": "eslint server client/src sfu/src examples",
+    "lint:fix": "eslint --fix server client/src sfu/src examples",
+    "docs:dev": "vitepress dev docs --port 3811",
+    "docs:build": "vitepress build docs",
+    "docs:preview": "vitepress preview docs"
+  },
+  "dependencies": {
+    "@elysiajs/cors": "^1.4.3",
+    "elysia": "^1.4.34",
+    "ws": "^8.23.4",
+    "yaml": "^2.9.1"
+  },
+  "devDependencies": {
+    "@raylay-io/client": "workspace:*",
+    "@stylistic/eslint-plugin": "^6.1.1",
+    "@types/node": "^26.6.12",
+    "@types/ws": "^8.18.2",
+    "@typescript/native": "npm:typescript@^7.1.2",
+    "bun-types": "^1.5.0",
+    "eslint": "^10.17.0",
+    "typescript": "npm:@typescript/typescript6@^6.0.2",
+    "typescript-eslint": "^8.77.0",
+    "vitepress": "^1.6.4"
+  },
+  "overrides": {
+    "vitepress": {
+      "vite": "^6.4.5"
+    }
+  },
+  "module": "server/main.ts",
+  "workspaces": [
+    "client",
+    "sfu"
+  ]
+}

@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="#0D1216" role="img" aria-label="Raylay">
+  <title>Raylay</title>
+  <style>@media(prefers-color-scheme:dark){svg:root{fill:#F2F5F7}}</style>
+  <path fill-rule="evenodd" d="M6 60V4H11.66667L19 15H26.5L19.16667 4H35A20 20 0 0 1 44.30307 41.7046L56.5 60H41.5L30.83333 44H19V60Z"/>
+  <path fill="#169DFF" d="M19 15H35A9 9 0 0 1 35 33H19Z"/>
+  <path fill="#72D7FF" d="M19 15L31 33H19Z"/>
+  <path fill="#2459EE" d="M26.5 15H35A9 9 0 0 1 38.12636 32.43954Z"/>
+</svg>

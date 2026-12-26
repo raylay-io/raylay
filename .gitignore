@@ -1,0 +1,52 @@
+# dependencies
+node_modules
+
+# build output
+dist/
+/build
+/app
+/app.map
+
+# env (use .env.example as template)
+.env
+.env.*
+!.env.example
+
+# caches
+**/.vitepress/cache/
+**/.vitepress/dist/
+**/.vite/
+**/.vite-temp/
+
+# os / editor
+.DS_Store
+*.pem
+*.crt
+*.key
+*.p12
+*.pfx
+
+# logs
+*.log
+npm-debug.log*
+
+# archives
+*.zip
+*.tar.gz
+*.tgz
+
+# bun
+*.bun
+package-lock.json
+
+# typescript build info
+*.tsbuildinfo
+
+# mcp codebase knowledge graph
+.codebase-memory/
+
+# local server storage
+/data/
+*.db
+*.db-shm
+*.db-wal

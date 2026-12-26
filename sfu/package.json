@@ -1,0 +1,40 @@
+{
+  "name": "@raylay-io/sfu",
+  "version": "0.1.0",
+  "description": "Raylay Selective Forwarding Unit — server-side WebRTC SFU",
+  "type": "module",
+  "main": "dist/index.js",
+  "module": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "files": ["dist", "README.md"],
+  "publishConfig": {
+    "access": "public"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/raylay-io/raylay.git",
+    "directory": "sfu"
+  },
+  "homepage": "https://github.com/raylay-io/raylay#readme",
+  "bugs": {
+    "url": "https://github.com/raylay-io/raylay/issues"
+  },
+  "scripts": {
+    "build": "rm -rf dist && tsc",
+    "dev": "tsc --watch"
+  },
+  "dependencies": {
+    "werift": "^0.29.4"
+  },
+  "devDependencies": {
+    "typescript": "^7.1.2"
+  },
+  "keywords": ["raylay", "sfu", "webrtc", "werift", "media"],
+  "license": "MIT"
+}
