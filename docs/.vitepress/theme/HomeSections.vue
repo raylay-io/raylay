@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { withBase } from 'vitepress'
 import RaylayDiagram from './RaylayDiagram.vue'
 
 const useCases = [
@@ -40,7 +41,7 @@ const useCases = [
       </div>
 
       <div class="rl-card-grid">
-        <a v-for="item in useCases" :key="item.href" class="rl-card" :href="item.href">
+        <a v-for="item in useCases" :key="item.href" class="rl-card" :href="withBase(item.href)">
           <div>
             <div class="rl-card-title">{{ item.title }}</div>
             <p class="rl-card-desc">{{ item.desc }}</p>
@@ -75,21 +76,21 @@ const useCases = [
           <p>
             Pure TypeScript core (<code>@raylay-io/client</code>) with zero UI dependencies, predictable lifecycle guards, and thin React and Vue adapters.
           </p>
-          <a href="/client-sdk">Browse SDK →</a>
+          <a :href="withBase('/client-sdk')">Browse SDK →</a>
         </div>
         <div class="rl-strip-item">
           <h3>Self-hosted Server</h3>
           <p>
             Compiles to a single Bun binary or Docker image with HTTP/WS rooms, SQLite persistence, ephemeral TURN credentials, webhooks, and optional SFU.
           </p>
-          <a href="/deployment">Self-hosting guide →</a>
+          <a :href="withBase('/deployment')">Self-hosting guide →</a>
         </div>
         <div class="rl-strip-item">
           <h3>Two participants</h3>
           <p>
             Watch one participant change a slide and the other confirm it. Run both clients in a single terminal.
           </p>
-          <a href="/getting-started">Run the example →</a>
+          <a :href="withBase('/getting-started')">Run the example →</a>
         </div>
       </div>
     </section>

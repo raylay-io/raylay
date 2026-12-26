@@ -1,12 +1,14 @@
 import { defineConfig } from 'vitepress';
 
+const base = process.env.DOCS_BASE ?? '/';
+
 export default defineConfig({
   title: 'Raylay',
   description: 'TypeScript SDK and self-hosted server for shared rooms, calls and direct connections.',
-  base: '/',
+  base,
   lang: 'en-US',
   lastUpdated: true,
-  head: [['link', { rel: 'icon', type: 'image/svg+xml', href: '/logo.svg' }]],
+  head: [['link', { rel: 'icon', type: 'image/svg+xml', href: `${base}logo.svg` }]],
   themeConfig: {
     logo: {
       light: '/raylay-wordmark.svg',
