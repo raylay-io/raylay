@@ -6,7 +6,12 @@ test('SFU trickle ICE resolves the BUNDLE mid after the answer and preserves exp
   const done = Promise.withResolvers<void>()
   const original = Object.getOwnPropertyDescriptor(globalThis, 'RTCPeerConnection')
 
+  let bundlePolicy: RTCBundlePolicy | undefined
+
   class Subscriber {
+    constructor(config: RTCConfiguration) {
+      bundlePolicy = config.bundlePolicy
+    }
     remoteDescription: RTCSessionDescriptionInit | null = null
     addTransceiver() {}
     createOffer() {
@@ -58,6 +63,7 @@ test('SFU trickle ICE resolves the BUNDLE mid after the answer and preserves exp
   try {
     await client.connect()
     await done.promise
+    expect(bundlePolicy).toBe('max-bundle')
     expect(received).toEqual([
       { candidate: 'early', sdpMid: '2' },
       { candidate: 'late', sdpMid: '2' },

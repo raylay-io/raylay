@@ -430,7 +430,7 @@ export class SfuClient extends TypedEmitter<SfuClientEventMap> {
       }
       before?.()
       if (!this._publisherPc) {
-        this._publisherPc = new RTCPeerConnection({ iceServers: this._opts.iceServers })
+        this._publisherPc = this._createPeerConnection()
         this._setupPublisherPc(this._publisherPc)
       }
       const pc = this._publisherPc
@@ -695,6 +695,12 @@ export class SfuClient extends TypedEmitter<SfuClientEventMap> {
     }
   }
 
+  private _createPeerConnection(): RTCPeerConnection {
+    // SFU согласует BUNDLE. Собираем ICE один раз для всех треков соединения,
+    // чтобы при одновременном входе и подписке не перегружать сигналинг.
+    return new RTCPeerConnection({ iceServers: this._opts.iceServers, bundlePolicy: 'max-bundle' })
+  }
+
   private _setupPublisherPc(pc: RTCPeerConnection): void {
     pc.onicecandidate = (event) => {
       if (event.candidate) {
@@ -787,7 +793,7 @@ export class SfuClient extends TypedEmitter<SfuClientEventMap> {
       this._subscriberPcs.delete(targetPeerId)
     }
 
-    const pc = new RTCPeerConnection({ iceServers: this._opts.iceServers })
+    const pc = this._createPeerConnection()
     this._subscriberPcs.set(targetPeerId, pc)
     this._setupSubscriberPc(pc, targetPeerId)
 
