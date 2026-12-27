@@ -121,6 +121,8 @@ export class Room {
   private _cameraEnabled = false
   private _micEnabled = false
   private _localStream: MediaStream | null = null
+  private _captures = new Map<'audio' | 'video', Promise<void>>()
+  private _switching: Promise<void> | null = null
 
   private _handlers = new Map<string, Set<(...args: unknown[]) => void>>()
 
@@ -264,7 +266,7 @@ export class Room {
     // чтобы ошибка getUserMedia не превратила повторный join() в тихий no-op.
     if (this._opts.autoCamera || this._opts.autoMic) {
       try {
-        await this._startLocalMedia(this._opts.autoCamera, this._opts.autoMic, generation)
+        await this._capture({ video: this._opts.autoCamera, audio: this._opts.autoMic })
       } catch (error) {
         session.destroy()
         if (this._session === session) {
@@ -349,51 +351,25 @@ export class Room {
   /**
    * Включить камеру и опубликовать видео-трек.
    */
-  async enableCamera(): Promise<void> {
-    if (this._cameraEnabled) {
-      return
-    }
-
-    const existingTrack = this._localStream?.getVideoTracks()[0]
-    if (existingTrack) {
-      existingTrack.enabled = true
-      this._cameraEnabled = true
-      this._emit('media:state', { camera: true, mic: this._micEnabled })
-
-      return
-    }
-
-    // Получаем доступ к камере; флаг поднимаем только после успеха и проверки жизненного цикла.
-    const gen = this._joinGeneration
-    const stream = await this._ensureLocalStream({ video: true })
-    if (this._destroyed || gen !== this._joinGeneration) {
-      return
-    }
-    this._cameraEnabled = true
-    const videoTrack = stream.getVideoTracks()[0]
-    if (videoTrack) {
-      this._session?.publish(videoTrack)
-    }
-
-    this._emit('media:state', { camera: true, mic: this._micEnabled })
+  enableCamera(): Promise<void> {
+    return this._enable('video')
   }
 
   /**
-   * Выключить камеру (останавливает трек, но не отписывает).
+   * Выключить камеру, сохранив трек для повторного включения.
    */
   disableCamera(): void {
+    this._captures.delete('video')
     if (!this._cameraEnabled) {
       return
     }
-    this._cameraEnabled = false
-
     if (this._localStream) {
       for (const track of this._localStream.getVideoTracks()) {
         track.enabled = false
       }
     }
 
-    this._emit('media:state', { camera: false, mic: this._micEnabled })
+    this._syncMediaState()
   }
 
   /**
@@ -412,50 +388,25 @@ export class Room {
   /**
    * Включить микрофон и опубликовать аудио-трек.
    */
-  async enableMic(): Promise<void> {
-    if (this._micEnabled) {
-      return
-    }
-
-    const existingTrack = this._localStream?.getAudioTracks()[0]
-    if (existingTrack) {
-      existingTrack.enabled = true
-      this._micEnabled = true
-      this._emit('media:state', { camera: this._cameraEnabled, mic: true })
-
-      return
-    }
-
-    const gen = this._joinGeneration
-    const stream = await this._ensureLocalStream({ audio: true })
-    if (this._destroyed || gen !== this._joinGeneration) {
-      return
-    }
-    this._micEnabled = true
-    const audioTrack = stream.getAudioTracks()[0]
-    if (audioTrack) {
-      this._session?.publish(audioTrack)
-    }
-
-    this._emit('media:state', { camera: this._cameraEnabled, mic: true })
+  enableMic(): Promise<void> {
+    return this._enable('audio')
   }
 
   /**
    * Выключить микрофон.
    */
   disableMic(): void {
+    this._captures.delete('audio')
     if (!this._micEnabled) {
       return
     }
-    this._micEnabled = false
-
     if (this._localStream) {
       for (const track of this._localStream.getAudioTracks()) {
         track.enabled = false
       }
     }
 
-    this._emit('media:state', { camera: this._cameraEnabled, mic: false })
+    this._syncMediaState()
   }
 
   /**
@@ -475,19 +426,47 @@ export class Room {
    * Переключить камеру на другое устройство (если доступно).
    */
   async switchCamera(): Promise<void> {
-    const devices = await navigator.mediaDevices.enumerateDevices()
+    if (this._destroyed) {
+      return
+    }
+    if (this._switching) {
+      return this._switching
+    }
+    const attempt = this._switchCamera(this._joinGeneration)
+    this._switching = attempt
+
+    try {
+      await attempt
+    } finally {
+      if (this._switching === attempt) {
+        this._switching = null
+      }
+    }
+  }
+
+  private async _switchCamera(generation: number): Promise<void> {
+    await this._captures.get('video')
+    if (!this._isJoinCurrent(generation)) {
+      return
+    }
+    const devices = await this.listDevices()
+    if (!this._isJoinCurrent(generation)) {
+      return
+    }
     const videoDevices = devices.filter((d) => d.kind === 'videoinput')
     if (videoDevices.length < 2) {
       return
     }
 
     // Выбираем следующую камеру
-    const currentLabel = this._localStream?.getVideoTracks()[0]?.label
-    const currentIdx = videoDevices.findIndex((d) => d.label === currentLabel)
+    const current = this._localStream?.getVideoTracks()[0]
+    const deviceId = current?.getSettings?.().deviceId
+    const byId = deviceId ? videoDevices.findIndex(d => d.deviceId === deviceId) : -1
+    // Некоторые источники возвращают идентификатор, которого нет в enumerateDevices().
+    const currentIdx = byId >= 0 ? byId : videoDevices.findIndex(d => d.label === current?.label)
     const next = videoDevices[(currentIdx + 1) % videoDevices.length]
 
     // Захват может быть отклонён: рабочая камера остаётся до получения замены.
-    const generation = this._joinGeneration
     const newStream = await this._getUserMedia({
       video: { deviceId: { exact: next.deviceId } },
     })
@@ -535,6 +514,7 @@ export class Room {
           this._session?.unpublish(track)
         }
         this._localStream.removeTrack(track)
+        track.removeEventListener('ended', this._onLocalEnded)
         track.stop()
       }
 
@@ -542,13 +522,22 @@ export class Room {
     } else {
       this._localStream = newStream
     }
+    newTrack.addEventListener('ended', this._onLocalEnded)
   }
 
   /**
    * Получить список доступных устройств.
    */
   async listDevices(): Promise<MediaDeviceInfo[]> {
-    return navigator.mediaDevices.enumerateDevices()
+    if (typeof navigator === 'undefined' || !navigator.mediaDevices?.enumerateDevices) {
+      throw new MediaDeviceError('unsupported')
+    }
+
+    try {
+      return await navigator.mediaDevices.enumerateDevices()
+    } catch (error) {
+      throw normalizeMediaError(error)
+    }
   }
 
   // ── Data ─────────────────────────────────────────────────────────────────
@@ -636,102 +625,106 @@ export class Room {
     }
   }
 
-  /**
-   * Захватить авто-медиа для входа.
-   *
-   * @param video включать ли видео
-   * @param audio включать ли аудио
-   * @param generation поколение попытки входа для проверки актуальности
-   */
-  private async _startLocalMedia(video: boolean, audio: boolean, generation: number): Promise<void> {
-    const constraints: MediaStreamConstraints = {}
-    if (video) {
-      constraints.video = true
-    }
-    if (audio) {
-      constraints.audio = true
-    }
+  // Автовход и ручное включение разделяют запросы к устройствам. Удаление
+  // из _captures отменяет публикацию конкретного трека при disable или leave.
+  private async _capture(constraints: { video?: boolean; audio?: boolean }): Promise<void> {
+    const kinds = (['audio', 'video'] as const).filter(kind => constraints[kind])
+    const request = this._getUserMedia(constraints).then(stream => {
+      const active = kinds.filter(kind => this._captures.get(kind) === request)
 
-    const stream = await this._getUserMedia(constraints)
-
-    // За время захвата устройств комнату могли покинуть/уничтожить — тогда
-    // не публикуем и сразу гасим полученные треки.
-    if (!this._isJoinCurrent(generation)) {
       for (const track of stream.getTracks()) {
-        try {
+        if (!active.some(kind => track.kind === kind) || track.readyState === 'ended') {
+          stream.removeTrack(track)
           track.stop()
-        } catch { /* ignore */ }
+        }
+      }
+
+      if (!active.length) {
+        return
+      }
+
+      const tracks = stream.getTracks()
+      if (!tracks.length) {
+        throw new MediaDeviceError('device_not_found')
+      }
+      // Изменения локального превью не должны добавлять треки в предыдущие
+      // публикации при подключении новых участников.
+      this._localStream ??= new MediaStream()
+
+      for (const track of tracks) {
+        this._localStream.addTrack(track)
+        track.addEventListener('ended', this._onLocalEnded)
+      }
+
+      this._session?.publish(stream)
+      this._syncMediaState()
+    })
+
+    for (const kind of kinds) {
+      this._captures.set(kind, request)
+    }
+
+    try {
+      await request
+    } finally {
+      for (const kind of kinds) {
+        if (this._captures.get(kind) === request) {
+          this._captures.delete(kind)
+        }
+      }
+    }
+  }
+
+  private readonly _onLocalEnded = (event: Event): void => {
+    this._dropLocalTrack(event.target as MediaStreamTrack)
+  }
+
+  private _dropLocalTrack(track: MediaStreamTrack): void {
+    if (!this._localStream?.getTracks().includes(track)) {
+      return
+    }
+    track.removeEventListener('ended', this._onLocalEnded)
+    this._localStream.removeTrack(track)
+    this._session?.unpublish(track)
+    this._syncMediaState()
+  }
+
+  private _syncMediaState(): void {
+    this._cameraEnabled = this._localStream?.getVideoTracks().some(t => t.enabled && t.readyState !== 'ended') ?? false
+    this._micEnabled = this._localStream?.getAudioTracks().some(t => t.enabled && t.readyState !== 'ended') ?? false
+    this._emit('media:state', { camera: this._cameraEnabled, mic: this._micEnabled })
+  }
+
+  private async _enable(kind: 'audio' | 'video'): Promise<void> {
+    if (this._destroyed) {
+      return
+    }
+    const pending = this._captures.get(kind)
+    if (pending) {
+      return pending
+    }
+    const existing = this._localStream?.getTracks().find(t => t.kind === kind)
+    if (existing?.readyState === 'ended') {
+      // Явный track.stop() не порождает событие ended.
+      this._dropLocalTrack(existing)
+    } else if (existing) {
+      if (!existing.enabled) {
+        existing.enabled = true
+        this._syncMediaState()
       }
 
       return
     }
 
-    this._localStream = stream
-    this._cameraEnabled = stream.getVideoTracks().some((track) => track.enabled)
-    this._micEnabled = stream.getAudioTracks().some((track) => track.enabled)
-    this._session?.publish(stream)
-    this._emit('media:state', { camera: this._cameraEnabled, mic: this._micEnabled })
-  }
-
-  private async _ensureLocalStream(constraints: MediaStreamConstraints): Promise<MediaStream> {
-    const gen = this._joinGeneration
-    if (this._localStream) {
-      const needsVideo = Boolean(constraints.video) && this._localStream.getVideoTracks().length === 0
-      const needsAudio = Boolean(constraints.audio) && this._localStream.getAudioTracks().length === 0
-      if (!needsVideo && !needsAudio) {
-        return this._localStream
-      }
-
-      const extraConstraints: MediaStreamConstraints = {}
-      if (needsVideo) {
-        extraConstraints.video = constraints.video
-      }
-      if (needsAudio) {
-        extraConstraints.audio = constraints.audio
-      }
-      const extraStream = await this._getUserMedia(extraConstraints)
-
-      if (this._destroyed || gen !== this._joinGeneration) {
-        for (const track of extraStream.getTracks()) {
-          track.stop()
-        }
-
-        return extraStream
-      }
-      if (!this._localStream) {
-        this._localStream = extraStream
-
-        return extraStream
-      }
-
-      for (const track of extraStream.getTracks()) {
-        if (track.kind === 'video' && !this._localStream.getVideoTracks().some((existing) => existing.id === track.id)) {
-          this._localStream.addTrack(track)
-        }
-        if (track.kind === 'audio' && !this._localStream.getAudioTracks().some((existing) => existing.id === track.id)) {
-          this._localStream.addTrack(track)
-        }
-      }
-
-      return this._localStream
-    }
-
-    const stream = await this._getUserMedia(constraints)
-    if (this._destroyed || gen !== this._joinGeneration) {
-      for (const track of stream.getTracks()) {
-        track.stop()
-      }
-
-      return stream
-    }
-    this._localStream = stream
-
-    return stream
+    return this._capture({ [kind]: true })
   }
 
   private _stopLocalMedia(): void {
+    this._captures.clear()
+    this._switching = null
     if (this._localStream) {
       for (const track of this._localStream.getTracks()) {
+        track.removeEventListener('ended', this._onLocalEnded)
         track.stop()
       }
 
