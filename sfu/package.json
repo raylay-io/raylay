@@ -1,6 +1,6 @@
 {
   "name": "@raylay-io/sfu",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Raylay Selective Forwarding Unit — server-side WebRTC SFU",
   "type": "module",
   "main": "dist/index.js",

@@ -69,6 +69,41 @@ class SubscriptionAborted extends Error {
   }
 }
 
+/** SFU присылает строку, сторонний сигналинг может передать RTCIceCandidateInit. */
+function parseIceCandidate(value: unknown): RTCIceCandidateInit | null {
+  if (typeof value === 'string') {
+    return { candidate: value }
+  }
+  if (!value || typeof value !== 'object' || !('candidate' in value) || typeof value.candidate !== 'string') {
+    return null
+  }
+
+  const candidate: RTCIceCandidateInit = { candidate: value.candidate }
+  if ('sdpMid' in value && typeof value.sdpMid === 'string') {
+    candidate.sdpMid = value.sdpMid
+  }
+  if ('sdpMLineIndex' in value && typeof value.sdpMLineIndex === 'number') {
+    candidate.sdpMLineIndex = value.sdpMLineIndex
+  }
+  if ('usernameFragment' in value && typeof value.usernameFragment === 'string') {
+    candidate.usernameFragment = value.usernameFragment
+  }
+
+  return candidate
+}
+
+async function addRemoteCandidate(pc: RTCPeerConnection, candidate: RTCIceCandidateInit): Promise<void> {
+  // Строка не содержит MID. После SDP answer берём первый активный MID BUNDLE.
+  if (candidate.sdpMid == null && candidate.sdpMLineIndex == null) {
+    const mid = pc.remoteDescription?.sdp.match(/^a=group:BUNDLE[ \t]+(\S+)/m)?.[1]
+    candidate = mid ? { ...candidate, sdpMid: mid } : { ...candidate, sdpMLineIndex: 0 }
+  }
+
+  try {
+    await pc.addIceCandidate(candidate)
+  } catch { /* После пересборки транспорта кандидат может относиться к прошлому соединению. */ }
+}
+
 // ─── SfuClient ──────────────────────────────────────────────────────────────
 
 /**
@@ -101,6 +136,7 @@ export class SfuClient extends TypedEmitter<SfuClientEventMap> {
   // Сериализация negotiate-операций, чтобы publish/renegotiation не гонялись.
   private _publishChain: Promise<void> = Promise.resolve()
   private _subscriptionChains = new Map<string, Promise<void>>()
+  private _subscriptionTimers = new Map<string, ReturnType<typeof setTimeout>>()
   // Ответ на текущий subscribe: следующая пересборка subscriber стартует
   // только после answer, иначе ответ предыдущего набора треков применяется к
   // новому peer connection и браузер отклоняет SDP по порядку m-line'ов.
@@ -395,7 +431,7 @@ export class SfuClient extends TypedEmitter<SfuClientEventMap> {
       }
       before?.()
       if (!this._publisherPc) {
-        this._publisherPc = new RTCPeerConnection({ iceServers: this._opts.iceServers })
+        this._publisherPc = this._createPeerConnection()
         this._setupPublisherPc(this._publisherPc)
       }
       const pc = this._publisherPc
@@ -660,6 +696,12 @@ export class SfuClient extends TypedEmitter<SfuClientEventMap> {
     }
   }
 
+  private _createPeerConnection(): RTCPeerConnection {
+    // SFU согласует BUNDLE. Собираем ICE один раз для всех треков соединения,
+    // чтобы при одновременном входе и подписке не перегружать сигналинг.
+    return new RTCPeerConnection({ iceServers: this._opts.iceServers, bundlePolicy: 'max-bundle' })
+  }
+
   private _setupPublisherPc(pc: RTCPeerConnection): void {
     pc.onicecandidate = (event) => {
       if (event.candidate) {
@@ -696,6 +738,25 @@ export class SfuClient extends TypedEmitter<SfuClientEventMap> {
    * Пересоздаёт subscriber PC при каждом изменении набора треков и ждёт answer
    * текущего offer, прежде чем начинать следующую пересборку.
    */
+  /** Схлопываем серию track-published (audio + video) в один subscribe offer. */
+  private _scheduleSubscription(targetPeerId: string, delayMs = 60): void {
+    if (targetPeerId === this._peerId || this._destroyed) {
+      return
+    }
+    const existing = this._subscriptionTimers.get(targetPeerId)
+    if (existing) {
+      clearTimeout(existing)
+    }
+    const generation = this._generation
+    const timer = setTimeout(() => {
+      this._subscriptionTimers.delete(targetPeerId)
+      if (!this._destroyed && generation === this._generation && this._state === 'connected') {
+        void this._ensureSubscription(targetPeerId)
+      }
+    }, delayMs)
+    this._subscriptionTimers.set(targetPeerId, timer)
+  }
+
   private _ensureSubscription(targetPeerId: string): Promise<void> {
     // Не подписываемся на собственные треки (roster включает себя).
     if (targetPeerId === this._peerId) {
@@ -752,7 +813,7 @@ export class SfuClient extends TypedEmitter<SfuClientEventMap> {
       this._subscriberPcs.delete(targetPeerId)
     }
 
-    const pc = new RTCPeerConnection({ iceServers: this._opts.iceServers })
+    const pc = this._createPeerConnection()
     this._subscriberPcs.set(targetPeerId, pc)
     this._setupSubscriberPc(pc, targetPeerId)
 
@@ -831,6 +892,11 @@ export class SfuClient extends TypedEmitter<SfuClientEventMap> {
   }
 
   private _removeRemotePeer(peerId: string): void {
+    const timer = this._subscriptionTimers.get(peerId)
+    if (timer) {
+      clearTimeout(timer)
+      this._subscriptionTimers.delete(peerId)
+    }
     this._subscriptionGenerations.set(peerId, (this._subscriptionGenerations.get(peerId) ?? 0) + 1)
     this._subscriptionChains.delete(peerId)
     this._peerTracks.delete(peerId)
@@ -848,6 +914,12 @@ export class SfuClient extends TypedEmitter<SfuClientEventMap> {
   private _closePeerConnections(stopTracks: boolean): void {
     this._generation += 1
     this._publishChain = Promise.resolve()
+
+    for (const timer of this._subscriptionTimers.values()) {
+      clearTimeout(timer)
+    }
+
+    this._subscriptionTimers.clear()
     this._subscriptionChains.clear()
     this._subscriptionGenerations.clear()
     this._producerIds.clear()
@@ -974,7 +1046,7 @@ export class SfuClient extends TypedEmitter<SfuClientEventMap> {
         }
         this._addRemoteTrack(peerId, trackId, kind === 'audio' ? 'audio' : 'video')
         this.emit('trackpublished', { peerId, trackId, kind: kind === 'audio' ? 'audio' : 'video' })
-        void this._ensureSubscription(peerId)
+        this._scheduleSubscription(peerId)
         break
       }
 
@@ -1004,10 +1076,10 @@ export class SfuClient extends TypedEmitter<SfuClientEventMap> {
         }
 
         try {
-          await pending.pc.setRemoteDescription(new RTCSessionDescription({
+          await pending.pc.setRemoteDescription({
             type: 'answer',
             sdp: typeof msg.sdp === 'string' ? msg.sdp : (msg.sdp as RTCSessionDescriptionInit).sdp ?? '',
-          }))
+          })
           await this._flushPendingIce(pending.pc)
           if (this._pendingPublish !== pending) {
             break
@@ -1061,10 +1133,10 @@ export class SfuClient extends TypedEmitter<SfuClientEventMap> {
         }
 
         try {
-          await pc.setRemoteDescription(new RTCSessionDescription({
+          await pc.setRemoteDescription({
             type: 'answer',
             sdp: typeof sdp === 'string' ? sdp : (sdp as RTCSessionDescriptionInit).sdp ?? '',
-          }))
+          })
           await this._flushPendingIce(pc)
           if (this._pendingSubscriptions.get(targetPeerId) === pending) {
             this._settleSubscription(targetPeerId)
@@ -1089,24 +1161,20 @@ export class SfuClient extends TypedEmitter<SfuClientEventMap> {
       }
 
       case 'sfu:ice': {
-        const candidate = msg.candidate as RTCIceCandidateInit
-        const transport = msg.transport as string
-        const targetPeerId = msg.targetPeerId as string
-        const pc = transport === 'publisher'
-          ? this._publisherPc
-          : this._subscriberPcs.get(targetPeerId)
-
+        const candidate = parseIceCandidate(msg.candidate)
+        let pc: RTCPeerConnection | null | undefined
+        if (msg.transport === 'publisher') {
+          pc = this._publisherPc
+        } else if (msg.transport === 'subscriber' && typeof msg.targetPeerId === 'string') {
+          pc = this._subscriberPcs.get(msg.targetPeerId)
+        }
         if (pc && candidate) {
           if (!pc.remoteDescription) {
             const queue = this._pendingIce.get(pc) ?? []
             queue.push(candidate)
             this._pendingIce.set(pc, queue)
           } else {
-            try {
-              await pc.addIceCandidate(candidate)
-            } catch {
-              // ignore stale candidate
-            }
+            await addRemoteCandidate(pc, candidate)
           }
         }
         break
@@ -1122,11 +1190,7 @@ export class SfuClient extends TypedEmitter<SfuClientEventMap> {
     this._pendingIce.delete(pc)
 
     for (const candidate of queue) {
-      try {
-        await pc.addIceCandidate(candidate)
-      } catch {
-        // ignore stale candidate
-      }
+      await addRemoteCandidate(pc, candidate)
     }
   }
 

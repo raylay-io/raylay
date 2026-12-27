@@ -12,10 +12,12 @@ import { TypedEmitter } from './emitter.js'
 import { RaylayClient } from './client.js'
 import { WsAdapter, type TransportAdapter } from './transport-adapter.js'
 import { Room, type RoomEventMap } from './room.js'
+import type { MediaStatsSnapshot } from './media-stats.js'
 import { createAudioSink, type AudioSink } from './audio-sink.js'
 import { createAudioLevelMonitor, type AudioLevelMonitor } from './audio-level.js'
 import {
   createRoomIceServerProvider,
+  resolveIceServers,
   type IceServerProvider,
   type IceServerSource,
 } from './ice-servers.js'
@@ -56,7 +58,10 @@ export interface JoinCallOptions {
   detectSpeaking?: boolean;
   /** Режим медиа: auto | mesh | sfu (по умолч. auto). */
   mode?: 'auto' | 'mesh' | 'sfu';
-  /** Максимум участников в P2P mesh до эскалации в SFU. */
+  /**
+   * Число участников mesh, включая себя (минимум 2, по умолчанию 3).
+   * В auto с URL SFU это порог перехода, в чистом mesh — максимум.
+   */
   meshThreshold?: number;
   /** ICE-серверы: статический массив, IceServerProvider или async-функция. */
   iceServers?: IceServerSource;
@@ -244,9 +249,11 @@ export class CallSession extends TypedEmitter<CallSessionEventMap> {
     forward('data')
     forward('statechange')
     forward('modechange')
+    forward('reconfiguring')
     forward('error')
     forward('roomempty')
     forward('media:state')
+    forward('devicechange')
   }
 
   get roomId(): string {
@@ -300,8 +307,14 @@ export class CallSession extends TypedEmitter<CallSessionEventMap> {
     return this.room.cameraEnabled ? Promise.resolve(this.room.disableCamera()) : this.room.enableCamera()
   }
 
-  switchCamera(): Promise<void> {
-    return this.room.switchCamera()
+  switchCamera(deviceId?: string): Promise<void> {
+    return this.room.switchCamera(deviceId)
+  }
+  switchMic(deviceId?: string): Promise<void> {
+    return this.room.switchMic(deviceId)
+  }
+  listDevices(): Promise<MediaDeviceInfo[]> {
+    return this.room.listDevices()
   }
   sendData(data: unknown): void {
     this.room.sendData(data)
@@ -311,6 +324,11 @@ export class CallSession extends TypedEmitter<CallSessionEventMap> {
     if (this._sink) {
       await this._sink.resume()
     }
+  }
+
+  /** Готовый срез телеметрии и качества звонка (битрейт, FPS, потери, jitter, quality). */
+  getMediaStats(): Promise<MediaStatsSnapshot> {
+    return this.room.getMediaStats()
   }
 
   /** Покинуть звонок и освободить все созданные ресурсы. */
@@ -432,16 +450,6 @@ export async function joinCall(options: JoinCallOptions): Promise<CallSession> {
     }
     sfuUrl = endpoints.sfuUrl
 
-    const connected = await connectRaylayClient(
-      endpoints.wsUrl,
-      options.token,
-      options.connectTimeoutMs ?? 10_000,
-    )
-    client = connected.client
-    roomId = roomId ?? connected.roomId
-    peerId = peerId ?? connected.peerId
-    transport = new WsAdapter(client)
-
     // Если явный iceServers не задан, мягко запрашиваем TURN у control plane.
     if (!iceSource && endpoints.httpUrl && options.fetchTurnCredentials !== false) {
       const provider = createRoomIceServerProvider({
@@ -457,6 +465,24 @@ export async function joinCall(options: JoinCallOptions): Promise<CallSession> {
           return []
         }
       }
+    }
+
+    // После авторизации сервер сразу объявляет участника. Пока ожидаем ICE,
+    // можем пропустить первое предложение WebRTC или сообщение о переходе на SFU.
+    try {
+      iceSource = await resolveIceServers(iceSource)
+      const connected = await connectRaylayClient(
+        endpoints.wsUrl,
+        options.token,
+        options.connectTimeoutMs ?? 10_000,
+      )
+      client = connected.client
+      roomId = roomId ?? connected.roomId
+      peerId = peerId ?? connected.peerId
+      transport = new WsAdapter(client)
+    } catch (error) {
+      ownedIceProvider?.destroy()
+      throw error
     }
   }
 

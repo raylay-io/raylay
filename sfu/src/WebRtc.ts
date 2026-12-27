@@ -41,35 +41,6 @@ export class EgressBitrateLimiter {
   }
 }
 
-/** Минимальный token-bucket pacer, применяющий REMB от конкретного receiver-а. */
-class RembPacer {
-  private _tokens = 0
-  private _lastUpdatedAt = Date.now()
-
-  allow(packetBytes: number, bitrateBps: bigint): boolean {
-    if (bitrateBps <= 0n) {
-      return true
-    }
-
-    const now = Date.now()
-    const bytesPerSecond = Number(bitrateBps) / 8
-    // Короткий burst не даёт накопить секунды media после паузы.
-    const capacity = Math.max(packetBytes, bytesPerSecond / 10)
-    this._tokens = Math.min(
-      capacity,
-      this._tokens + ((now - this._lastUpdatedAt) / 1_000) * bytesPerSecond,
-    )
-    this._lastUpdatedAt = now
-
-    if (this._tokens < packetBytes) {
-      return false
-    }
-    this._tokens -= packetBytes
-
-    return true
-  }
-}
-
 /**
  * Создать server-side RTCPeerConnection для SFU.
  */
@@ -81,7 +52,13 @@ export async function createServerPeerConnection(
 ): Promise<PeerConnectionTransport> {
   const { RTCPeerConnection } = await import('werift')
 
-  const pc = new RTCPeerConnection({ iceServers, iceAdditionalHostAddresses })
+  const pc = new RTCPeerConnection({
+    iceServers,
+    iceAdditionalHostAddresses,
+    // Не блокируем setLocalDescription на 5с ожидания полного ICE-сбора:
+    // сервер уже отдаёт кандидаты через onIceCandidate (trickle ICE).
+    iceGatheringCompletion: 'standard',
+  })
 
   const transport: PeerConnectionTransport = {
     peerConnection: pc,
@@ -169,26 +146,24 @@ export function attachProducerTrack(
   const upstreamByDownstreamSequence = new Map<number, number>()
   const forwardedNacks = new Map<number, number>()
   const sender = pc.addTrack(forwardingTrack)
-  const pacer = new RembPacer()
 
   const rtpSub = sourceTrack.onReceiveRtp.subscribe((packet) => {
-    // werift обновляет receiverEstimatedMaxBitrate до вызова onRtcp.
-    // Пока receiver не прислал REMB (=0), SFU не вводит искусственный лимит.
-    if (!pacer.allow(packet.payload.length, sender.receiverEstimatedMaxBitrate)) {
-      return
-    }
     if (egressLimiter && !egressLimiter.allow(packet.payload.length)) {
       return
     }
     const upstreamSequence = packet.header.sequenceNumber
     // A retransmission resolves the request and permits a later genuine loss.
     forwardedNacks.delete(upstreamSequence)
-    forwardingTrack.onReceiveRtp.execute(packet)
+    // Каждый подписчик получает клон пакета: werift переписывает RTP-заголовок
+    // (SSRC, sequence, payloadType) in-place, и без клона первый подписчик
+    // портит пакет для остальных.
+    const copy = packet.clone()
+    forwardingTrack.onReceiveRtp.execute(copy)
     // RTCRtpSender переписывает RTP-header синхронно до первого await в
     // sendRtp. Откладываем чтение на microtask, чтобы сохранить его
     // downstream sequence для обратного NACK.
     queueMicrotask(() => {
-      upstreamByDownstreamSequence.set(packet.header.sequenceNumber, upstreamSequence)
+      upstreamByDownstreamSequence.set(copy.header.sequenceNumber, upstreamSequence)
       if (upstreamByDownstreamSequence.size > 128) {
         upstreamByDownstreamSequence.delete(upstreamByDownstreamSequence.keys().next().value!)
       }

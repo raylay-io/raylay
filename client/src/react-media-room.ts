@@ -45,6 +45,9 @@ export interface UseMediaRoomResult extends RoomSnapshot {
   enableCamera(): Promise<void>;
   disableCamera(): void;
   toggleCamera(): void;
+  switchCamera(deviceId?: string): Promise<void>;
+  switchMic(deviceId?: string): Promise<void>;
+  listDevices(): Promise<MediaDeviceInfo[]>;
   sendData(data: unknown): void;
   /** Повторить воспроизведение после клика пользователя. */
   resumeAudio(): Promise<void>;
@@ -211,6 +214,20 @@ export function useMediaRoom(options: UseMediaRoomOptions): UseMediaRoomResult {
         })
       }
     }, [room, snapshot.cameraEnabled, guard]),
+    switchCamera: useCallback((deviceId?: string) => guard(async () => {
+      await room?.switchCamera(deviceId)
+    }), [room, guard]),
+    switchMic: useCallback((deviceId?: string) => guard(async () => {
+      await room?.switchMic(deviceId)
+    }), [room, guard]),
+    listDevices: useCallback(async () => {
+      let devices: MediaDeviceInfo[] = []
+      await guard(async () => {
+        devices = await room?.listDevices() ?? []
+      })
+
+      return devices
+    }, [room, guard]),
     sendData: useCallback((data: unknown) => room?.sendData(data), [room]),
     resumeAudio: useCallback(async () => {
       await sinkRef.current?.resume()

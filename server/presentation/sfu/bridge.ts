@@ -8,7 +8,10 @@
 import { SfuServer } from '@raylay-io/sfu'
 import type { SfuRoom } from '@raylay-io/sfu'
 import { config } from '@/config'
+import createLogger from '@/utils/logger'
 import { buildIceServers } from './ice'
+
+const logger = createLogger()
 
 // ─── Типы signalling-сообщений ──────────────────────────────────────────────
 
@@ -148,6 +151,7 @@ export class SfuBridge {
             return
           }
 
+          const startedAt = Date.now()
           const answerSdp = await room.addPublisher(peerId, msg.sdp, {
             iceServers: this._iceServers(),
             onIceCandidate: (candidate) => {
@@ -158,25 +162,32 @@ export class SfuBridge {
               })
             },
           })
+          const tracks = (() => {
+            const peer = room.peers.get(peerId)
+            const pc = peer?.transport?.peerConnection as {
+              getTransceivers(): Array<{ mid?: string; receiver: { track?: { id?: string } } }>;
+            } | undefined
+
+            return (pc?.getTransceivers() ?? []).flatMap(transceiver => {
+              const trackId = transceiver.receiver.track?.id
+
+              return transceiver.mid != null && trackId && peer?.producers.has(trackId)
+                ? [{ mid: transceiver.mid, trackId }]
+                : []
+            })
+          })()
+          logger.info('sfu_publish_done', {
+            roomId,
+            peerId,
+            dtMs: Date.now() - startedAt,
+            tracksCount: tracks.length,
+          })
           sendResponse({
             type: 'sfu:published',
             requestId: msg.requestId,
             sdp: answerSdp,
             // Werift может выдать иной track id; MID одинаков на обеих сторонах SDP.
-            tracks: (() => {
-              const peer = room.peers.get(peerId)
-              const pc = peer?.transport?.peerConnection as {
-                getTransceivers(): Array<{ mid?: string; receiver: { track?: { id?: string } } }>;
-              } | undefined
-
-              return (pc?.getTransceivers() ?? []).flatMap(transceiver => {
-                const trackId = transceiver.receiver.track?.id
-
-                return transceiver.mid != null && trackId && peer?.producers.has(trackId)
-                  ? [{ mid: transceiver.mid, trackId }]
-                  : []
-              })
-            })(),
+            tracks,
           })
           break
         }
@@ -202,6 +213,7 @@ export class SfuBridge {
           }
 
           const targetPeerId = msg.targetPeerId
+          const startedAt = Date.now()
           const result = await room.addSubscriber(peerId, targetPeerId, msg.sdp, {
             trackIds: msg.trackIds,
             iceServers: this._iceServers(),
@@ -213,6 +225,14 @@ export class SfuBridge {
                 candidate,
               })
             },
+          })
+          logger.info('sfu_subscribe_done', {
+            roomId,
+            peerId,
+            targetPeerId,
+            dtMs: Date.now() - startedAt,
+            producersCount: result.producers.length,
+            kinds: result.producers.map(p => p.kind),
           })
           sendResponse({
             type: 'sfu:subscribed',
@@ -279,11 +299,13 @@ export class SfuBridge {
           sendResponse({ type: 'sfu:error', requestId: msg.requestId, targetPeerId: msg.targetPeerId, reason: `Unknown message type: ${(msg as unknown as Record<string, unknown>).type}` })
       }
     } catch (err) {
+      const reason = err instanceof Error ? err.message : String(err)
+      logger.warn('sfu_message_error', { roomId, peerId, type: msg.type, targetPeerId: msg.targetPeerId, reason })
       sendResponse({
         type: 'sfu:error',
         requestId: msg.requestId,
         targetPeerId: msg.targetPeerId,
-        reason: err instanceof Error ? err.message : String(err),
+        reason,
       })
     }
   }
@@ -342,6 +364,7 @@ export class SfuBridge {
         this._sink?.broadcast(roomId, { type: 'sfu:peer-left', peerId }, peerId)
       })
       room.on('trackpublished', ({ peerId, trackId, kind }) => {
+        logger.info('sfu_track_published', { roomId, peerId, trackId, kind })
         this._sink?.broadcast(roomId, {
           type: 'sfu:track-published',
           peerId,
@@ -350,6 +373,7 @@ export class SfuBridge {
         }, peerId)
       })
       room.on('trackunpublished', ({ peerId, trackId }) => {
+        logger.info('sfu_track_unpublished', { roomId, peerId, trackId })
         this._sink?.broadcast(roomId, {
           type: 'sfu:track-unpublished',
           peerId,

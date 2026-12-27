@@ -380,6 +380,8 @@ export class RaylayClient extends TypedEmitter<RaylayEventMap> {
 
         if (this._reconnectAttempt > 0) {
           this.emit('reconnected', msg)
+          // После authenticated сервер пришлёт актуальный состав заново.
+          this._peers.clear()
           this._reconnectAttempt = 0
         } else {
           this.emit('connected', msg)

@@ -44,6 +44,9 @@ One new message kind. Its rules:
 3. **Server-assigned sender.** Fill `from` from the authenticated session, never
    from the request body. Otherwise identity in a call is trivially spoofable.
 4. **Join/leave notifications** for the room, delivered on the same channel.
+   Forward a confirmed departure as `{ type: 'leave', from: peerId, payload: {} }`
+   to free the slot even when the peer never published media. `WsAdapter`
+   does this automatically. The backend supplies the departing peer's ID.
 5. **Authorization** — who may start a call at all is your domain logic.
 6. **Short-lived TURN credentials.** See [TURN/STUN](./turn.md). This is the only
    real infrastructure work; without it, calls fail behind NAT in ways that are
@@ -172,6 +175,80 @@ levels.on('speaking', ({ peerId, speaking }) => ui.highlight(peerId, speaking));
 levels.on('level', ({ peerId, level }) => ui.meter(peerId, level));
 ```
 
+## Choosing a microphone or camera
+
+`joinCall()` returns a session with the same input controls as `Room`. Enumerate
+devices without starting capture. A browser may hide labels or identifiers
+until the user grants access.
+
+```ts
+async function inputs() {
+  const devices = await call.listDevices();
+  return {
+    microphones: devices.filter(d => d.kind === 'audioinput' && d.deviceId),
+    cameras: devices.filter(d => d.kind === 'videoinput' && d.deviceId),
+  };
+}
+
+// Call these from the corresponding device picker or button.
+const selectMic = (id: string) => call.switchMic(id);
+const selectCamera = (id: string) => call.switchCamera(id);
+const nextMic = () => call.switchMic();
+const nextCamera = () => call.switchCamera();
+
+const refresh = () => void inputs().then(renderPickers).catch(showDeviceError);
+call.on('devicechange', refresh);
+refresh();
+// When the picker closes, detach its listener.
+call.off('devicechange', refresh);
+```
+
+An explicit selection requests that exact browser device ID. Choosing the
+current input again does nothing. Without an ID the SDK cycles through the
+visible inputs of that kind. If fewer than two have usable IDs, it keeps the
+current input. Concurrent identical selections share one request. Different
+selections for the same input run in order.
+
+Switching preserves mute. Selecting an input before first use can request
+permission and acquire a disabled track. Call `enableMic()` or `enableCamera()`
+when the user wants to transmit. If the browser denies the replacement,
+the working track stays active. When a device disappears and the browser ends
+its track, the SDK clears its enabled flag and emits `media:state`. Let the user
+pick or enable a replacement. The SDK forwards the browser's `devicechange`
+event while joined. Call `listDevices()` again to retrieve the current list.
+
+React's `useMediaRoom` exposes the same three methods. Read failures from
+`deviceError` and subscribe to `devicechange` on the returned `room`.
+
+On mobile devices with single-camera hardware and multiple lenses, calling
+`switchCamera()` without an ID jumps directly between front and back cameras,
+releasing the active camera first when required by the platform.
+
+## Connection quality & media stats
+
+Call `await call.getMediaStats()` (or `await room.getMediaStats()`) on an
+interval to render signal bars, FPS, bitrate, packet loss, or jitter without
+parsing raw `RTCStatsReport` objects. It works identically in mesh and SFU
+modes and computes bitrate and loss deltas between calls automatically.
+
+```ts
+const stats = await call.getMediaStats();
+// stats.quality: 'excellent' | 'good' | 'fair' | 'poor' | 'unknown'
+// stats.txKbps, stats.rxKbps, stats.lossPct, stats.jitterMs, stats.candidateType
+for (const [peerId, peer] of Object.entries(stats.peers)) {
+  ui.renderQualityBadge(peerId, peer.quality, peer.fps, peer.rxKbps);
+}
+```
+
+When a call in `auto` mode switches from mesh to SFU, subscribe to
+`reconfiguring` to keep the UI calm while media routes rebuild:
+
+```ts
+call.on('reconfiguring', ({ active, from, to }) => {
+  ui.setBanner(active ? `Reconfiguring media (${from} → ${to})…` : null);
+});
+```
+
 ## Device errors
 
 Browsers throw differently named `DOMException`s for the same situation. Every
@@ -227,9 +304,33 @@ function CallScreen({ transport, myUserId, peerUserId }) {
 For other frameworks, `createRoomStore(room)` gives the same snapshot with a
 plain `subscribe` / `getSnapshot` pair.
 
-## Limits
+## Choosing a mesh limit
 
-Group calls run as a P2P mesh up to `meshThreshold` participants by default,
-including yourself. With an SFU URL configured, `auto` mode escalates the call
-to the server-side SFU once the room passes that threshold — see
-[Media sessions](./media-sessions.md).
+`meshThreshold` counts everyone in the call, including you. It defaults to
+**3**. Set the same value for every participant when joining a call.
+For example, to allow six participants over your own transport:
+
+```typescript
+const call = await joinCall({
+  roomId: callId,
+  peerId: myUserId,
+  transport,
+  meshThreshold: 6,
+});
+```
+
+- In `mesh` mode or without an SFU URL, six participants can use mesh. When a seventh tries
+  to connect, a full client emits an `error` with reason
+  `mesh_capacity_exceeded` and keeps its existing connections.
+- With a transport and an SFU URL, `auto` starts the switch to the SFU
+  **when the sixth participant joins**. If the connection fails, the client
+  reports `sfu_escalation` and keeps the existing mesh connections.
+
+The SDK applies the limit locally. Enforce room capacity on your signaling
+backend as well to prevent different clients from accepting different peers.
+
+Each participant sends a copy of their media to every other participant.
+Going from three to six people increases each sender's outgoing streams
+from two to five. Test upload bandwidth and CPU on your target devices
+with cameras enabled before raising the limit for video calls.
+See [Media sessions](./media-sessions.md) for SFU configuration.

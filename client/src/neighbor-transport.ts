@@ -25,6 +25,10 @@ export class NeighborTransport implements TransportAdapter {
     }
   }
 
+  offMessage(handler: (message: SignalingMessage) => void): void {
+    this.handlers.delete(handler)
+  }
+
   send(message: SignalingMessage): void {
     // Первое знакомство использует half-trickle info. Не смешиваем его с
     // negotiationneeded/ICE, которые браузер генерирует во время prepare().

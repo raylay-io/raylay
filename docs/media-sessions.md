@@ -2,7 +2,8 @@
 
 Raylay provides signalling, mesh P2P media and a server-side SFU for group
 calls. `Room` exposes one API for both 1-on-1 and conferences: **auto** mode
-starts on mesh and escalates to SFU when the room grows past `meshThreshold`.
+starts on mesh when a transport is available and switches to a configured SFU
+when the room reaches `meshThreshold`.
 The SFU routes RTP/RTCP, auto-subscribes participants to published tracks and
 uses trickle ICE with TURN. The remaining gate before calling it
 production-grade is browser end-to-end verification across NAT; see
@@ -53,10 +54,14 @@ room.destroy();
 | `unpublish(track\|sender)` | Unpublish media |
 | `enableCamera()` / `disableCamera()` / `toggleCamera()` | Camera management |
 | `enableMic()` / `disableMic()` / `toggleMic()` | Microphone management |
-| `switchCamera()` | Switch to next video device |
+| `switchCamera(deviceId?)` | Pick a camera or cycle to the next one |
+| `switchMic(deviceId?)` | Pick a microphone or cycle to the next one |
+| `on('devicechange', cb)` | The browser reported a device list change. Refresh with `listDevices()` |
 | `listDevices()` | Enumerate media devices |
 | `sendData(data)` | Send arbitrary data to all participants |
 | `getPeers()` | List peer IDs |
+| `getStats(peerId?)` | Raw WebRTC `RTCStatsReport` (or per-peer map in SFU mode) |
+| `getMediaStats()` | Structured telemetry snapshot (`quality`, `txKbps`, `rxKbps`, `lossPct`, `jitterMs`, per-peer `fps` and `quality`) |
 | `cameraEnabled` / `micEnabled` | Getters for local device state |
 | `on('peer.joined', cb)` | Peer joined (now includes `metadata`) |
 | `on('peer.left', cb)` | Peer left |
@@ -66,6 +71,8 @@ room.destroy();
 | `on('track', cb)` | Incoming media track |
 | `on('data', cb)` | Incoming data (generic) |
 | `on('media:state', cb)` | Local camera/mic state change |
+| `on('modechange', cb)` | Media path switched (`mesh` → `sfu`) |
+| `on('reconfiguring', cb)` | Media route transition started/finished (`{ active, reason, from, to }`) |
 | `on('roomempty', cb)` | Last participant left — room is empty |
 | `on('statechange', cb)` | Room state change |
 | `on('error', cb)` | Error event |
@@ -84,13 +91,19 @@ the caller.
 
 SfuSession is the lower-level media session. Prefer `Room` for new code.
 Automatically selects the mode:
-- **Mesh** (transport, no server URL) — P2P via EdgeSession. Past the threshold
+- **Mesh** (transport, `mode: 'mesh'` ignores the SFU URL) — P2P via EdgeSession. Past the threshold
   it emits `mesh_capacity_exceeded` and requires an SFU.
 - **SFU** (server URL) — roster, auto-subscribe to published tracks, RTP/RTCP
   forwarding and trickle ICE; TURN is handed out as short-lived credentials.
 - **auto** (default) — mesh while small, then escalates to SFU once participants
   reach `meshThreshold` and a URL is available. Listen to `modechange` to update
   the UI.
+
+`joinCall`, `Room` and `SfuSession.start` accept the same `meshThreshold`
+option. It includes the local participant and defaults to **3**. Finite values
+are rounded down with a minimum of **2**. Non-finite values use the default.
+There is no fixed upper limit in the SDK. See [Choosing a mesh limit](./calls.md#choosing-a-mesh-limit)
+for an example and guidance on sizing.
 
 ### Mesh mode (P2P, no server)
 
@@ -157,6 +170,10 @@ session.on('message', ({ from, data }) => {
 });
 ```
 
+When only some mesh data channels are open, `sendData` uses directed signaling
+for the remaining peers. When no direct channel is available, it sends one
+broadcast through the transport.
+
 ### SfuSession API
 
 | Method/Event | Description |
@@ -166,6 +183,7 @@ session.on('message', ({ from, data }) => {
 | `unpublish(track\|sender)` | Unpublish media |
 | `sendData(data)` | Send data (DataChannel → transport fallback) |
 | `getPeers()` | List peer IDs |
+| `getPeerMetadata(peerId)` | Read metadata supplied in a mesh join signal, if available |
 | `leave()` | Leave session |
 | `destroy()` | Full cleanup |
 | `on('track', cb)` | Incoming media track |
@@ -290,20 +308,26 @@ Allows `EdgeSession` and `SfuSession` to work with any transport:
 
 ```typescript
 interface TransportAdapter {
-  onMessage(handler: (msg: SignalingMessage) => void): void;
+  onMessage(handler: (msg: SignalingMessage) => void, replayPeers?: boolean): void;
+  offMessage?(handler: (msg: SignalingMessage) => void): void;
   send(msg: SignalingMessage): void;
   destroy?(): void;
 }
 ```
 
+Implement `offMessage` to release individual listeners when a call ends on a
+shared transport. If the adapter keeps a roster, it can replay current peers as
+`join` events on subscription. Skip that replay when `replayPeers` is false.
+
 ### SignalingMessage types
 
-`'offer' | 'answer' | 'ice' | 'reconnect' | 'chat' | 'join' | 'call' | 'mode'`
+`'offer' | 'answer' | 'ice' | 'reconnect' | 'chat' | 'join' | 'leave' | 'call' | 'mode'`
 
 - `offer` / `answer` / `ice` — WebRTC signaling
 - `reconnect` — ICE restart request
 - `chat` — data messages (generic fallback when DataChannel is unavailable)
 - `join` — mesh room presence announcement
+- `leave` — incoming departure confirmed by the backend. `WsAdapter` derives it from `peer:leave`.
 - `call` — `CallController` invite/accept/decline/busy/hangup frames
 - `mode` — mesh/SFU escalation coordination
 
@@ -322,6 +346,7 @@ const transport = new WsAdapter(client);
 ```typescript
 const chatAdapter: TransportAdapter = {
   onMessage: (handler) => socket.on('media:signal', handler),
+  offMessage: (handler) => socket.off('media:signal', handler),
   send: (msg) => socket.emit('media:signal', msg),
 };
 ```

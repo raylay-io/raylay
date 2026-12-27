@@ -26,7 +26,7 @@
 
 import type { IceServerProvider } from './ice-servers.js'
 import { TypedEmitter } from './emitter.js'
-import type { TransportAdapter } from './transport-adapter.js'
+import type { SignalingMessage, TransportAdapter } from './transport-adapter.js'
 import { decodeConnectionInfo, encodeCompactConnectionInfo } from './connection-info.js'
 
 // ─── Типы ───────────────────────────────────────────────────────────────────
@@ -136,10 +136,8 @@ export class EdgeSession extends TypedEmitter<EdgeSessionEventMap> {
   private _destroyed = false
 
   // Perfect negotiation state
-  private _makingOffer = false
   private _polite: boolean
   private _ignoreOffer = false
-  private _settingRemoteAnswer = false
   private _pendingIce: RTCIceCandidateInit[] = []
   private _messageChain: Promise<void> = Promise.resolve()
 
@@ -209,14 +207,17 @@ export class EdgeSession extends TypedEmitter<EdgeSessionEventMap> {
     this._iceServerProvider?.on('refresh', this._onIceRefresh)
     this._iceServerProvider?.on('error', this._onIceProviderError)
 
-    // Подписка на transport, если передан
-    if (this._transport) {
-      this._transport.onMessage((msg) => {
-        this._messageChain = this._messageChain.then(() => this._handleTransportMessage(msg)).catch((err) => {
-          this.emit('error', { reason: `transport_msg: ${err}` })
-        })
-      })
+    this._transport?.onMessage(this._onSignal, false)
+  }
+
+  private readonly _onSignal = (msg: SignalingMessage): void => {
+    if (this._destroyed || (msg.to && this.peerId && msg.to !== this.peerId) ||
+      (msg.from && this.targetPeerId && msg.from !== this.targetPeerId)) {
+      return
     }
+    this._messageChain = this._messageChain.then(() => this._handleTransportMessage(msg)).catch((err) => {
+      this.emit('error', { reason: `transport_msg: ${err}` })
+    })
   }
 
   get connectionState(): RTCPeerConnectionState {
@@ -423,6 +424,20 @@ export class EdgeSession extends TypedEmitter<EdgeSessionEventMap> {
     return senders
   }
 
+  /** Сменить источник существующего sender без повторного согласования SDP. */
+  async replaceTrack(oldTrack: MediaStreamTrack, newTrack: MediaStreamTrack): Promise<void> {
+    const sender = this._senders.get(oldTrack.id)
+    if (!sender || this._destroyed) {
+      throw new Error('Published sender unavailable')
+    }
+
+    await sender.replaceTrack(newTrack)
+    if (!this._destroyed && this._senders.get(oldTrack.id) === sender) {
+      this._senders.delete(oldTrack.id)
+      this._senders.set(newTrack.id, sender)
+    }
+  }
+
   /**
    * Отписаться от публикации трека по sender или track.
    */
@@ -508,6 +523,7 @@ export class EdgeSession extends TypedEmitter<EdgeSessionEventMap> {
       return
     }
     this._destroyed = true
+    this._transport?.offMessage?.(this._onSignal)
     this._iceServerProvider?.off('refresh', this._onIceRefresh)
     this._iceServerProvider?.off('error', this._onIceProviderError)
 
@@ -647,17 +663,18 @@ export class EdgeSession extends TypedEmitter<EdgeSessionEventMap> {
     }
 
     // Perfect negotiation: create offer when new tracks are added
-    pc.onnegotiationneeded = async () => {
-      if (this._destroyed || !this._transport || !this._opts.autoNegotiate) {
-        return
-      }
+    pc.onnegotiationneeded = () => {
+      // SLD и входящие offer/answer не должны обгонять друг друга, особенно
+      // при одновременной повторной публикации после восстановления сигналинга.
+      this._messageChain = this._messageChain.then(async () => {
+        if (this._destroyed || !this._transport || !this._opts.autoNegotiate || pc.signalingState !== 'stable') {
+          return
+        }
 
-      try {
-        this._makingOffer = true
         await this._ensureIceConfiguration()
         this._ensureDataChannel()
         await pc.setLocalDescription()
-        if (this._transport && pc.localDescription) {
+        if (!this._destroyed && pc.localDescription?.type === 'offer') {
           this._transport.send({
             type: 'offer',
             payload: { sdp: pc.localDescription.sdp, type: pc.localDescription.type },
@@ -665,11 +682,9 @@ export class EdgeSession extends TypedEmitter<EdgeSessionEventMap> {
             to: this.targetPeerId ?? undefined,
           })
         }
-      } catch (err) {
+      }).catch((err) => {
         this.emit('error', { reason: `negotiationneeded: ${err}` })
-      } finally {
-        this._makingOffer = false
-      }
+      })
     }
 
     // State change отслеживание
@@ -743,24 +758,9 @@ export class EdgeSession extends TypedEmitter<EdgeSessionEventMap> {
   /**
    * Обработка входящего signalling-сообщения (live mode).
    */
-  private async _handleTransportMessage(msg: {
-    type: string;
-    payload: unknown;
-    from?: string;
-    to?: string;
-  }): Promise<void> {
-    // После close() общая transport-подписка ещё может доставлять сообщения —
-    // игнорируем их, чтобы не трогать закрытый RTCPeerConnection.
+  private async _handleTransportMessage(msg: SignalingMessage): Promise<void> {
+    // close() мог произойти, пока сообщение ждало в очереди.
     if (this._destroyed) {
-      return
-    }
-
-    // Один transport обслуживает несколько mesh-сессий. Чужой directed
-    // signalling не должен обрабатываться всеми RTCPeerConnection.
-    if (msg.to && this.peerId && msg.to !== this.peerId) {
-      return
-    }
-    if (msg.from && this.targetPeerId && msg.from !== this.targetPeerId) {
       return
     }
 
@@ -768,9 +768,7 @@ export class EdgeSession extends TypedEmitter<EdgeSessionEventMap> {
       case 'offer': {
         await this._ensureIceConfiguration()
         // Perfect negotiation — glare handling
-        const readyForOffer = !this._makingOffer &&
-          (this._pc.signalingState === 'stable' || this._settingRemoteAnswer)
-        const offerCollision = !readyForOffer
+        const offerCollision = this._pc.signalingState !== 'stable'
         this._ignoreOffer = offerCollision && !this._polite
         if (this._ignoreOffer) {
           // Impolite peer игнорирует offer при коллизии
@@ -780,7 +778,17 @@ export class EdgeSession extends TypedEmitter<EdgeSessionEventMap> {
         const description = msg.payload as RTCSessionDescriptionInit
 
         // Современный WebRTC атомарно откатывает собственный offer при glare.
-        await this._pc.setRemoteDescription(description)
+        try {
+          await this._pc.setRemoteDescription(description)
+        } catch (error) {
+          // Старые реализации WebRTC требуют явного rollback при конфликте.
+          if (!offerCollision || this._pc.signalingState !== 'have-local-offer' ||
+            (error as Error)?.name !== 'InvalidStateError') {
+            throw error
+          }
+          await this._pc.setLocalDescription({ type: 'rollback' })
+          await this._pc.setRemoteDescription(description)
+        }
 
         this._remoteDescriptionSet = true
         await this._flushPendingIce()
@@ -799,15 +807,9 @@ export class EdgeSession extends TypedEmitter<EdgeSessionEventMap> {
 
       case 'answer': {
         const description = msg.payload as RTCSessionDescriptionInit
-        this._settingRemoteAnswer = true
-
-        try {
-          await this._pc.setRemoteDescription(description)
-          this._remoteDescriptionSet = true
-          await this._flushPendingIce()
-        } finally {
-          this._settingRemoteAnswer = false
-        }
+        await this._pc.setRemoteDescription(description)
+        this._remoteDescriptionSet = true
+        await this._flushPendingIce()
 
         break
       }
@@ -842,10 +844,6 @@ export class EdgeSession extends TypedEmitter<EdgeSessionEventMap> {
         if (this._opts.autoRestartIce) {
           await this.restartIce()
         }
-        break
-      }
-
-      case 'join': {
         break
       }
     }

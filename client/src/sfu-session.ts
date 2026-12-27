@@ -5,12 +5,11 @@
  * Выбор режима:
  * - mode: 'sfu' → SFU (через SfuClient)
  * - mode: 'mesh' → Mesh (N × EdgeSession)
- * - mode: 'auto' → Mesh для 1:1; при росте комнаты выше meshThreshold
- *   автоматически эскалирует в SFU, если передан url. Без transport-а и с
- *   url — сразу SFU.
+ * - mode: 'auto' → Mesh с переходом на SFU при достижении meshThreshold,
+ *   если передан url. Если есть только url, сразу используется SFU.
  *
  * В P2P mesh ограничение по умолчанию — три участника (локальный и два
- * удалённых). Большее число переводит звонок на SFU.
+ * удалённых).
  *
  * @example
  * ```ts
@@ -40,7 +39,10 @@ export interface SfuSessionStartOptions {
   peerId?: string;
   iceServers?: RTCIceServer[];
   mode?: 'auto' | 'mesh' | 'sfu';
-  /** Максимум участников в P2P mesh, включая локального peer (2–3). */
+  /**
+   * Число участников mesh, включая себя (минимум 2, по умолчанию 3).
+   * В auto с URL SFU это порог перехода, в чистом mesh — максимум.
+   */
   meshThreshold?: number;
   /** Произвольные метаданные о себе (пробрасываются в peerjoined другим участникам) */
   metadata?: Record<string, unknown>;
@@ -68,6 +70,13 @@ export interface SfuPeerInfo {
 
 export type SfuSessionState = 'idle' | 'connecting' | 'connected' | 'disconnected' | 'failed'
 
+export interface ReconfiguringEvent {
+  active: boolean;
+  reason: 'escalating_to_sfu' | 'reconnecting';
+  from?: 'mesh' | 'sfu';
+  to?: 'mesh' | 'sfu';
+}
+
 export interface SfuSessionEventMap {
   track: SfuTrackEvent;
   /** Входящее сообщение (generic-данные от signalling-транспорта) */
@@ -86,6 +95,8 @@ export interface SfuSessionEventMap {
   peerconnectionstatechange: { peerId: string; state: RTCPeerConnectionState };
   /** Смена media-режима на лету: mesh → sfu при росте комнаты. */
   modechange: { from: 'mesh' | 'sfu'; to: 'mesh' | 'sfu' };
+  /** Перестройка медиа-маршрута (эскалация mesh → SFU или переподключение). */
+  reconfiguring: ReconfiguringEvent;
 }
 
 export interface SfuSessionDebugPeerInfo extends EdgeSessionDebugInfo {
@@ -102,7 +113,10 @@ export interface SfuSessionDebugInfo {
 
 const DEFAULT_MESH_THRESHOLD = 3
 const MIN_MESH_PARTICIPANTS = 2
-const MAX_MESH_PARTICIPANTS = 3
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
 
 // ─── SfuSession ─────────────────────────────────────────────────────────────
 
@@ -113,14 +127,16 @@ export class SfuSession {
   private _mode: 'mesh' | 'sfu'
   private _meshMaxParticipants: number
   private _transport: TransportAdapter | null = null
+  private _onMeshSignal?: (msg: SignalingMessage) => void
   private _destroyTransportOnClose = false
+  // В режиме mesh ненулевой клиент означает незавершённое подключение к SFU.
   private _sfuClient: SfuClient | null = null
   private _sfuUrl = ''
   private _sfuToken = ''
   private _iceServers: RTCIceServer[] = []
-  private _escalating = false
   private _sfuPeers = new Set<string>()
   private _edgeSessions = new Map<string, EdgeSession>()
+  private _disconnectTimers = new Map<string, ReturnType<typeof setTimeout>>()
   private _localStreams: MediaStream[] = []
   private _remoteTracks = new Map<string, SfuTrackEvent[]>()
   private _handlers = new Map<string, Set<(...args: unknown[]) => void>>()
@@ -170,10 +186,10 @@ export class SfuSession {
     const mode = options.mode ?? 'auto'
     const peerId = options.peerId ?? `peer_${Date.now()}`
     const roomId = options.roomId ?? `room_${Date.now()}`
-    const meshMaxParticipants = Math.min(
-      MAX_MESH_PARTICIPANTS,
-      Math.max(MIN_MESH_PARTICIPANTS, options.meshThreshold ?? DEFAULT_MESH_THRESHOLD),
-    )
+    const threshold = options.meshThreshold ?? DEFAULT_MESH_THRESHOLD
+    const meshMaxParticipants = Number.isFinite(threshold)
+      ? Math.max(MIN_MESH_PARTICIPANTS, Math.floor(threshold))
+      : DEFAULT_MESH_THRESHOLD
 
     const transport: TransportAdapter | null = options.transport ?? null
     const sfuUrl = options.url ?? ''
@@ -202,7 +218,7 @@ export class SfuSession {
     // Внедрённый transport по умолчанию не разрушаем: это ответственность
     // владельца (см. EdgeSession.destroyTransportOnClose).
     session._destroyTransportOnClose = options.destroyTransportOnClose ?? false
-    session._sfuUrl = sfuUrl
+    session._sfuUrl = mode === 'auto' ? sfuUrl : ''
     session._sfuToken = options.token ?? ''
     session._iceServers = options.iceServers ?? []
 
@@ -229,17 +245,17 @@ export class SfuSession {
 
     // Если есть transport и mesh mode, подписываемся на signalling
     if (resolvedMode === 'mesh' && transport) {
-      session._setupMeshSignalling(transport)
-      // Анонсируем своё присутствие — чтобы существующие участники создали EdgeSession
-      const joinPayload: Record<string, unknown> = { peerId }
-      if (session._localMetadata) {
-        joinPayload.metadata = session._localMetadata
+      try {
+        session._setupMeshSignalling(transport)
+        const joinPayload: Record<string, unknown> = { peerId }
+        if (session._localMetadata) {
+          joinPayload.metadata = session._localMetadata
+        }
+        transport.send({ type: 'join', payload: joinPayload, from: peerId })
+      } catch (error) {
+        session.destroy()
+        throw error
       }
-      transport.send({
-        type: 'join',
-        payload: joinPayload,
-        from: peerId,
-      })
     }
 
     return session
@@ -248,39 +264,16 @@ export class SfuSession {
   // ── Mode escalation ─────────────────────────────────────────────────────
 
   /**
-   * Перейти из mesh в SFU, когда комната выросла выше порога.
+   * Перейти из mesh в SFU, когда комната достигла порога.
    * Локальные стримы перепубликуются, удалённые треки придут из roster.
    */
   private async _escalateToSfu(): Promise<void> {
-    if (this._mode === 'sfu' || this._escalating || !this._sfuUrl) {
+    if (this._state !== 'connected' || this._mode === 'sfu' || this._sfuClient || !this._sfuUrl) {
       return
     }
-    this._escalating = true
-    const from = this._mode
 
-    // Best-effort сигнал остальным: они также перейдут в SFU, если могут.
-    // Адресно каждому mesh-peer (broadcast может быть host-only).
-    for (const peerId of this._edgeSessions.keys()) {
-      this._transport?.send({
-        type: 'mode',
-        payload: { media: 'sfu' },
-        from: this._peerId,
-        to: peerId,
-      })
-    }
-
-    // Рвём mesh-сессии.
-    for (const peerId of this._edgeSessions.keys()) {
-      this._emit('peerleft', { peerId })
-    }
-
-    for (const session of this._edgeSessions.values()) {
-      session.close()
-    }
-
-    this._edgeSessions.clear()
-    this._remoteTracks.clear()
-
+    // Пока SFU не подтвердил вход, все участники продолжают звонок в mesh.
+    this._emit('reconfiguring', { active: true, reason: 'escalating_to_sfu', from: 'mesh', to: 'sfu' })
     const client = new SfuClient({
       url: this._sfuUrl,
       token: this._sfuToken,
@@ -289,25 +282,48 @@ export class SfuSession {
       iceServers: this._iceServers,
     })
     this._sfuClient = client
-    this._setupSfuMessaging(client)
 
     try {
       await client.connect()
     } catch (error) {
-      this._escalating = false
-      this._emit('error', { reason: `sfu_escalation: ${error}` })
+      if (this._sfuClient === client) {
+        this._sfuClient = null
+        client.destroy()
+        this._emit('reconfiguring', { active: false, reason: 'escalating_to_sfu', from: 'mesh', to: 'sfu' })
+        this._emit('error', { reason: `sfu_escalation: ${error}` })
+      }
 
       return
     }
 
-    if (this._destroyed) {
-      client.destroy()
-      this._sfuClient = null
-
+    // leave() отменяет handshake, при этом connect() может успешно завершиться.
+    if (this._sfuClient !== client) {
       return
     }
 
     this._mode = 'sfu'
+    const previousPeers = Array.from(this._edgeSessions.keys())
+    this._closeMesh()
+    this._setupSfuMessaging(client)
+
+    for (const peerId of previousPeers) {
+      if (this._state !== 'connected') {
+        this._emit('reconfiguring', { active: false, reason: 'escalating_to_sfu', from: 'mesh', to: 'sfu' })
+
+        return
+      }
+
+      this._announceSfu(peerId)
+      this._emit('peerleft', { peerId })
+    }
+
+    // sfu:ready приходит до завершения connect(), поэтому читаем готовый состав.
+    this._syncSfuPeers(client)
+    if (this._state !== 'connected') {
+      this._emit('reconfiguring', { active: false, reason: 'escalating_to_sfu', from: 'mesh', to: 'sfu' })
+
+      return
+    }
 
     for (const stream of this._localStreams) {
       client.publish(stream).catch((err) => {
@@ -315,21 +331,33 @@ export class SfuSession {
       })
     }
 
-    this._emit('modechange', { from, to: 'sfu' })
+    this._emit('modechange', { from: 'mesh', to: 'sfu' })
+    this._emit('reconfiguring', { active: false, reason: 'escalating_to_sfu', from: 'mesh', to: 'sfu' })
   }
 
-  /**
-   * Проверить, не пора ли эскалировать: порог mesh превышен.
-   */
-  private _maybeEscalate(): void {
-    if (this._mode !== 'mesh' || this._escalating || !this._sfuUrl) {
-      return
+  private _announceSfu(peerId: string): void {
+    // Сбой доставки одному участнику не должен прерывать переход остальных.
+    try {
+      this._transport?.send({ type: 'mode', payload: { media: 'sfu' }, from: this._peerId, to: peerId })
+    } catch (error) {
+      this._emit('error', { reason: `sfu_escalation_signal: ${error}` })
     }
-    // `_edgeSessions.size` — удалённые участники; +1 локальный.
-    if (this._edgeSessions.size + 1 < this._meshMaxParticipants) {
-      return
+  }
+
+  private _closeMesh(): void {
+    for (const timer of this._disconnectTimers.values()) {
+      clearTimeout(timer)
     }
-    void this._escalateToSfu()
+
+    this._disconnectTimers.clear()
+
+    for (const session of this._edgeSessions.values()) {
+      session.close()
+    }
+
+    this._edgeSessions.clear()
+    this._remoteTracks.clear()
+    this._peerMetadata.clear()
   }
 
   // ── Public API ──────────────────────────────────────────────────────────
@@ -359,32 +387,44 @@ export class SfuSession {
     }
   }
 
-  /** Заменить источник медиа, сохраняя SFU producer и согласованный MID. */
+  /** Заменить источник на действующих соединениях и для будущих участников. */
   async replaceTrack(oldTrack: MediaStreamTrack, newTrack: MediaStreamTrack): Promise<void> {
     if (this._destroyed) {
       throw new Error('Session destroyed')
     }
-    if (oldTrack.kind !== newTrack.kind) {
-      throw new Error('Replacement track kind must match')
+    if (oldTrack.kind !== newTrack.kind || newTrack.readyState === 'ended') {
+      throw new Error('Invalid replacement track')
     }
-    if (this._mode === 'sfu' && this._sfuClient) {
-      await this._sfuClient.replaceTrack(oldTrack, newTrack)
-      if (this._destroyed) {
-        throw new Error('Session destroyed')
+
+    // Итератор Map видит и тех, кто присоединился во время замены. При
+    // эскалации карта очищается, а новую публикацию подхватывает SFU.
+    const changed: EdgeSession[] = []
+
+    try {
+      for (const session of this._edgeSessions.values()) {
+        await session.replaceTrack(oldTrack, newTrack)
+        changed.push(session)
       }
-      this._localStreams = this._localStreams.map(stream => {
-        const tracks = stream.getTracks()
 
-        return tracks.some(track => track.id === oldTrack.id)
-          ? new MediaStream(tracks.map(track => track.id === oldTrack.id ? newTrack : track))
-          : stream
-      })
-
-      return
+      if (this._mode === 'sfu' && this._sfuClient) {
+        await this._sfuClient.replaceTrack(oldTrack, newTrack)
+      }
+    } catch (error) {
+      // Ошибка у одного участника не должна лишить остальных рабочего трека.
+      await Promise.allSettled(changed.map(session => session.replaceTrack(newTrack, oldTrack)))
+      throw error
     }
-    // Mesh браузеров поддерживает обычный цикл снятия/добавления; SFU SDP здесь нет.
-    this.unpublish(oldTrack)
-    this.publish(newTrack)
+
+    if (this._destroyed) {
+      throw new Error('Session destroyed')
+    }
+    this._localStreams = this._localStreams.map(stream => {
+      const tracks = stream.getTracks()
+
+      return tracks.some(track => track.id === oldTrack.id)
+        ? new MediaStream(tracks.map(track => track.id === oldTrack.id ? newTrack : track))
+        : stream
+    })
   }
 
   /**
@@ -419,6 +459,11 @@ export class SfuSession {
         session.unpublish(trackOrSender)
       }
     }
+  }
+
+  /** Метаданные из join-сигнала участника текущей mesh-сессии. */
+  getPeerMetadata(peerId: string): Record<string, unknown> | undefined {
+    return this._peerMetadata.get(peerId) ?? undefined
   }
 
   /**
@@ -475,21 +520,21 @@ export class SfuSession {
     }
 
     const peers = Object.fromEntries(
-      Array.from(this._remoteTracks.entries()).map(([peerId, tracks]) => [
+      Array.from(this._sfuPeers).map(peerId => [
         peerId,
         {
           connectionState: 'connected' as RTCPeerConnectionState,
           iceConnectionState: 'connected' as RTCIceConnectionState,
           signalingState: 'stable' as RTCSignalingState,
           dataChannelState: 'closed' as const,
-          remoteTrackCount: tracks.length,
+          remoteTrackCount: this._remoteTracks.get(peerId)?.length ?? 0,
         },
       ]),
     )
 
     return {
       mode: 'sfu',
-      peerCount: this._remoteTracks.size,
+      peerCount: this._sfuPeers.size,
       peers,
     }
   }
@@ -504,39 +549,34 @@ export class SfuSession {
    * Входящие данные приходят через событие `message`.
    */
   sendData(data: unknown): void {
-    if (this._destroyed) {
+    if (this._state !== 'connected') {
+      return
+    }
+    if (this._mode === 'sfu') {
+      this._sfuClient?.sendMessage(data)
+
       return
     }
 
-    // SFU: через SfuClient
-    if (this._mode === 'sfu' && this._sfuClient) {
-      this._sfuClient.sendMessage(data)
+    const fallback: string[] = []
+
+    for (const [peerId, session] of this._edgeSessions) {
+      if (!session.sendData(data)) {
+        fallback.push(peerId)
+      }
+    }
+
+    const message: SignalingMessage = { type: 'chat', payload: data, from: this._peerId }
+    if (fallback.length === this._edgeSessions.size) {
+      // Пока прямых каналов нет, сохраняем broadcast, в том числе до первого join.
+      this._transport?.send(message)
 
       return
     }
 
-    // Mesh: через DataChannel каждой EdgeSession (если открыт)
-    if (this._mode === 'mesh') {
-      let sent = false
-
-      for (const session of this._edgeSessions.values()) {
-        if (session.sendData(data)) {
-          sent = true
-        }
-      }
-
-      if (sent) {
-        return
-      }
-    }
-
-    // Fallback на signalling-транспорт
-    if (this._transport) {
-      this._transport.send({
-        type: 'chat',
-        payload: data,
-        from: this._peerId,
-      } as unknown as SignalingMessage)
+    // Повторный broadcast продублировал бы данные у участников с открытым каналом.
+    for (const to of fallback) {
+      this._transport?.send({ ...message, to })
     }
   }
 
@@ -572,18 +612,17 @@ export class SfuSession {
       return
     }
 
+    this._stopMeshSignalling()
     if (this._mode === 'mesh') {
-      for (const session of this._edgeSessions.values()) {
-        session.close()
-      }
-
-      this._edgeSessions.clear()
+      this._closeMesh()
+      this._sfuClient?.destroy()
+      this._sfuClient = null
     } else if (this._sfuClient) {
       // Отключаемся, но не гасим локальные треки — это делает destroy().
       this._sfuClient.disconnect()
+      this._remoteTracks.clear()
     }
     this._sfuPeers.clear()
-    this._escalating = false
 
     this._setState('disconnected')
   }
@@ -623,7 +662,6 @@ export class SfuSession {
     this._handlers.clear()
     this._remoteTracks.clear()
     this._sfuPeers.clear()
-    this._escalating = false
   }
 
   // ── Private ─────────────────────────────────────────────────────────────
@@ -657,13 +695,34 @@ export class SfuSession {
     // EdgeSession в live-режиме сам обрабатывает offer/answer/ice через transport.
     // Здесь мы только создаём EdgeSession при появлении нового peer
     // и пробрасываем входящие data-сообщения.
-    transport.onMessage((msg: SignalingMessage) => {
-      if (this._destroyed) {
+    this._onMeshSignal = (msg) => {
+      if (this._destroyed || this._state !== 'connected' || msg.type === 'call') {
         return
       }
 
       const from = msg.from
-      if (!from) {
+      if (!from || from === this._peerId) {
+        return
+      }
+      // WsAdapter сохраняет адреса групповой доставки relay-сообщений.
+      const groupRelay = msg.type === 'chat' && (msg.to === 'all' || msg.to === 'host')
+      if (msg.to && msg.to !== this._peerId && !groupRelay) {
+        return
+      }
+
+      // После перехода на SFU комната может снова стать меньше порога.
+      // Новый участник узнаёт текущий режим через исходный сигналинг.
+      if (this._mode === 'sfu') {
+        if (msg.type === 'join' && !this._sfuPeers.has(from)) {
+          this._announceSfu(from)
+        }
+
+        return
+      }
+
+      if (msg.type === 'leave') {
+        this._removeMeshPeer(from, isRecord(msg.payload) && msg.payload.reset === true)
+
         return
       }
 
@@ -677,26 +736,11 @@ export class SfuSession {
         return
       }
 
-      // После эскалации mesh-signalling больше не обслуживаем.
-      if (this._escalating || this._mode === 'sfu') {
-        return
-      }
-
       if (msg.type === 'chat') {
         // Data-сообщение от другого участника
         this._emit('message', { from, data: msg.payload })
 
         return
-      }
-
-      // Извлекаем метаданные из join-сигнала
-      if (msg.type === 'join') {
-        const payload = msg.payload as Record<string, unknown> | undefined
-        if (payload?.metadata) {
-          this._peerMetadata.set(from, payload.metadata as Record<string, unknown>)
-        } else {
-          this._peerMetadata.set(from, null)
-        }
       }
 
       // Создаём EdgeSession при получении первого signalling от нового peer
@@ -725,7 +769,9 @@ export class SfuSession {
         this._setupEdgeSessionEvents(session, from)
 
         // Оповещаем о новом участнике с метаданными
-        const metadata = this._peerMetadata.get(from) ?? undefined
+        const payload = msg.type === 'join' ? msg.payload : null
+        const metadata = isRecord(payload) && isRecord(payload.metadata) ? payload.metadata : undefined
+        this._peerMetadata.set(from, metadata ?? null)
         this._emit('peerjoined', {
           peerId: from,
           streams: [],
@@ -737,9 +783,43 @@ export class SfuSession {
           session.publish(stream)
         }
 
-        this._maybeEscalate()
+        // В лимит входит и локальный участник.
+        if (this._sfuUrl && this._edgeSessions.size + 1 >= this._meshMaxParticipants) {
+          void this._escalateToSfu()
+        }
       }
-    })
+    }
+    transport.onMessage(this._onMeshSignal)
+  }
+
+  private _stopMeshSignalling(): void {
+    if (this._onMeshSignal) {
+      this._transport?.offMessage?.(this._onMeshSignal)
+      this._onMeshSignal = undefined
+    }
+  }
+
+  /** Выход по сигналингу и закрытие WebRTC могут прийти в любом порядке. */
+  private _removeMeshPeer(peerId: string, reset = false): void {
+    const timer = this._disconnectTimers.get(peerId)
+    if (timer) {
+      clearTimeout(timer)
+      this._disconnectTimers.delete(peerId)
+    }
+
+    const session = this._edgeSessions.get(peerId)
+    if (!session) {
+      return
+    }
+    this._edgeSessions.delete(peerId)
+    session.close()
+    this._remoteTracks.delete(peerId)
+    this._peerMetadata.delete(peerId)
+    this._emit('peerleft', { peerId })
+
+    if (!reset && this._edgeSessions.size === 0) {
+      this._emit('roomempty', undefined as never)
+    }
   }
 
   private _setupEdgeSessionEvents(session: EdgeSession, peerId: string): void {
@@ -769,20 +849,32 @@ export class SfuSession {
     session.on('connectionstatechange', (state) => {
       this._emit('peerconnectionstatechange', { peerId, state })
 
-      if (state === 'failed' || state === 'closed') {
-        if (this._edgeSessions.get(peerId) !== session) {
-          return
+      if (state === 'connected') {
+        const timer = this._disconnectTimers.get(peerId)
+        if (timer) {
+          clearTimeout(timer)
+          this._disconnectTimers.delete(peerId)
         }
-        this._edgeSessions.delete(peerId)
-        session.close()
-        this._remoteTracks.delete(peerId)
-        this._peerMetadata.delete(peerId)
-        this._emit('peerleft', { peerId })
 
-        // Если никого не осталось — комната пуста
-        if (this._edgeSessions.size === 0) {
-          this._emit('roomempty', undefined as never)
+        return
+      }
+
+      if (state === 'disconnected' && this._edgeSessions.get(peerId) === session) {
+        if (!this._disconnectTimers.has(peerId)) {
+          const timer = setTimeout(() => {
+            this._disconnectTimers.delete(peerId)
+            if (this._edgeSessions.get(peerId) === session && session.connectionState === 'disconnected') {
+              this._removeMeshPeer(peerId)
+            }
+          }, 5000)
+          this._disconnectTimers.set(peerId, timer)
         }
+
+        return
+      }
+
+      if ((state === 'failed' || state === 'closed') && this._edgeSessions.get(peerId) === session) {
+        this._removeMeshPeer(peerId)
       }
     })
 
@@ -803,13 +895,7 @@ export class SfuSession {
     sfuClient.on('peerjoined', ({ peerId }) => this._registerSfuPeer(peerId))
     sfuClient.on('peerleft', ({ peerId }) => this._unregisterSfuPeer(peerId))
 
-    sfuClient.on('connected', ({ peerId, peers }) => {
-      for (const peer of peers) {
-        if (peer.peerId !== peerId) {
-          this._registerSfuPeer(peer.peerId)
-        }
-      }
-    })
+    sfuClient.on('connected', () => this._syncSfuPeers(sfuClient))
 
     sfuClient.on('track', (event) => {
       const trackEvent: SfuTrackEvent = {
@@ -826,13 +912,30 @@ export class SfuSession {
     sfuClient.on('error', ({ reason }) => this._emit('error', { reason }))
   }
 
+  /** После переподключения в составе могут отсутствовать ушедшие за время обрыва. */
+  private _syncSfuPeers(client: SfuClient): void {
+    const peers = new Set(client.getPeers().map(peer => peer.peerId))
+    if (client.peerId) {
+      peers.delete(client.peerId)
+    }
+
+    for (const peerId of this._sfuPeers) {
+      if (!peers.has(peerId)) {
+        this._unregisterSfuPeer(peerId)
+      }
+    }
+
+    for (const peerId of peers) {
+      this._registerSfuPeer(peerId)
+    }
+  }
+
   /** Зарегистрировать SFU-peer и один раз сообщить о его появлении. */
   private _registerSfuPeer(peerId: string): void {
-    if (!peerId || peerId === this._peerId || this._sfuPeers.has(peerId)) {
+    if (this._state === 'disconnected' || !peerId || peerId === this._peerId || this._sfuPeers.has(peerId)) {
       return
     }
     this._sfuPeers.add(peerId)
-    this._peerMetadata.set(peerId, null)
     this._emit('peerjoined', { peerId, streams: [], metadata: undefined })
   }
 
@@ -842,7 +945,6 @@ export class SfuSession {
       return
     }
     this._remoteTracks.delete(peerId)
-    this._peerMetadata.delete(peerId)
     this._emit('peerleft', { peerId })
   }
 }

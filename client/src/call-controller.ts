@@ -107,7 +107,7 @@ export class CallController extends TypedEmitter<CallControllerEventMap> {
       clearTimeout: (handle) => clearTimeout(handle),
     }
 
-    this._transport.onMessage((message) => this._onMessage(message))
+    this._transport.onMessage(this._onMessage, false)
   }
 
   get state(): CallState {
@@ -194,6 +194,7 @@ export class CallController extends TypedEmitter<CallControllerEventMap> {
       return
     }
     this._destroyed = true
+    this._transport.offMessage?.(this._onMessage)
     if (this._call && this._state !== 'idle') {
       this.hangup()
     }
@@ -203,8 +204,9 @@ export class CallController extends TypedEmitter<CallControllerEventMap> {
 
   // ── Приём сигналов ──────────────────────────────────────────────────────
 
-  private _onMessage(message: SignalingMessage): void {
-    if (this._destroyed || message.type !== 'call') {
+  private readonly _onMessage = (message: SignalingMessage): void => {
+    if (this._destroyed || message.type !== 'call' || message.from === this._selfId ||
+      (message.to && message.to !== this._selfId)) {
       return
     }
     const signal = parseCallSignal(message.payload)

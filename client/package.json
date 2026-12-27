@@ -1,6 +1,6 @@
 {
   "name": "@raylay-io/client",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Raylay WebSocket client SDK with auto-reconnect, message buffering, and framework-agnostic core",
   "type": "module",
   "sideEffects": false,
