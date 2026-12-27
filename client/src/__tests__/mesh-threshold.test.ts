@@ -188,6 +188,112 @@ describe('meshThreshold', () => {
     }
   })
 
+  test('signaling waits for ICE and restores mesh peers after reauthentication', async () => {
+    let iceReady = false
+    let authenticatedTooEarly = false
+    let attempts = 0
+    const restored = Promise.withResolvers<void>()
+    const server = Bun.serve({
+      hostname: '127.0.0.1',
+      port: 0,
+      fetch(request, server) {
+        if (!server.upgrade(request)) {
+          return new Response(null, { status: 400 })
+        }
+      },
+      websocket: {
+        message(socket, raw) {
+          if (JSON.parse(String(raw)).type !== 'auth') {
+            return
+          }
+          authenticatedTooEarly ||= !iceReady
+          attempts++
+          socket.send(JSON.stringify({
+            type: 'authenticated', peerId: 'local', role: 'host', roomId: 'test', isReconnect: attempts > 1,
+          }))
+          socket.send(JSON.stringify({ type: 'peer_connected', peerId: 'remote', role: 'client' }))
+          if (attempts === 1) {
+            socket.close(4001, 'interrupted')
+          }
+        },
+      },
+    })
+    const closed = spyOn(RTCPeerConnection.prototype, 'close')
+    let empty = 0
+    let call
+
+    try {
+      call = await joinCall({
+        ...options,
+        wsUrl: 'ws://127.0.0.1:' + server.port,
+        token: 'test',
+        mode: 'mesh',
+        iceServers: async () => {
+          await Bun.sleep(20)
+          iceReady = true
+
+          return []
+        },
+      })
+      call.on('roomempty', () => empty++)
+      call.on('peer.joined', () => {
+        if (attempts === 2) {
+          restored.resolve()
+        }
+      })
+      await restored.promise
+      expect(authenticatedTooEarly).toBe(false)
+      expect(closed).toHaveBeenCalledTimes(1)
+      expect(empty).toBe(0)
+      expect(call.peers.map(p => p.peerId)).toEqual(['remote'])
+    } finally {
+      call?.leave()
+      closed.mockRestore()
+      server.stop(true)
+    }
+  })
+
+  test('a polite peer retries a colliding offer if WebRTC needs explicit rollback', async () => {
+    const operations: string[] = []
+
+    class PeerConnection {
+      signalingState = 'have-local-offer'
+      localDescription = { type: 'answer', sdp: 'answer' }
+
+      async setRemoteDescription() {
+        operations.push('offer')
+        if (this.signalingState === 'have-local-offer') {
+          throw new DOMException('collision', 'InvalidStateError')
+        }
+        this.signalingState = 'have-remote-offer'
+      }
+
+      async setLocalDescription(description?: RTCSessionDescriptionInit) {
+        operations.push(description?.type ?? 'answer')
+        this.signalingState = 'stable'
+      }
+
+      close() {}
+    }
+
+    Object.defineProperty(globalThis, 'RTCPeerConnection', { configurable: true, value: PeerConnection })
+    const { transport, emit } = createSignaling()
+    const response = Promise.withResolvers<SignalingMessage>()
+    transport.send = message => response.resolve(message)
+    const session = new EdgeSession({
+      transport, peerId: 'a', targetPeerId: 'b', stopLocalTracksOnClose: false,
+    })
+    session.on('error', ({ reason }) => response.reject(new Error(reason)))
+
+    try {
+      emit({ type: 'offer', from: 'b', payload: { type: 'offer', sdp: 'offer' } })
+      expect((await response.promise).type).toBe('answer')
+      expect(operations).toEqual(['offer', 'rollback', 'offer', 'answer'])
+    } finally {
+      session.close()
+    }
+  })
+
   const sfuUrl = 'wss://example.com/media'
 
   test('explicit mesh stays direct even if an SFU endpoint is available', async () => {

@@ -100,6 +100,14 @@ export class WsAdapter implements TransportAdapter {
     this._emit({ type: 'leave', from: peerId, payload: { peerId } })
   }
 
+  // После повторной авторизации сервер заново присылает состав. На другой
+  // стороне старый WebRTC уже закрыт по peer:leave.
+  private readonly _onReconnected = (): void => {
+    for (const peer of this._client.peers.values()) {
+      this._emit({ type: 'leave', from: peer.peerId, payload: { peerId: peer.peerId, reset: true } })
+    }
+  }
+
   constructor(client: RaylayClient) {
     this._client = client
   }
@@ -179,6 +187,7 @@ export class WsAdapter implements TransportAdapter {
 
     this._client.on('peer:join', this._onPeerJoin)
     this._client.on('peer:leave', this._onPeerLeave)
+    this._client.on('reconnected', this._onReconnected)
   }
 
   send(msg: SignalingMessage): void {
@@ -253,6 +262,7 @@ export class WsAdapter implements TransportAdapter {
     }
     this._client.off('peer:join', this._onPeerJoin)
     this._client.off('peer:leave', this._onPeerLeave)
+    this._client.off('reconnected', this._onReconnected)
     this._subscribed = false
   }
 

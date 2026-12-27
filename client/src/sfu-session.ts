@@ -686,7 +686,7 @@ export class SfuSession {
       }
 
       if (msg.type === 'leave') {
-        this._removeMeshPeer(from)
+        this._removeMeshPeer(from, isRecord(msg.payload) && msg.payload.reset === true)
 
         return
       }
@@ -765,7 +765,7 @@ export class SfuSession {
   }
 
   /** Выход по сигналингу и закрытие WebRTC могут прийти в любом порядке. */
-  private _removeMeshPeer(peerId: string): void {
+  private _removeMeshPeer(peerId: string, reset = false): void {
     const session = this._edgeSessions.get(peerId)
     if (!session) {
       return
@@ -776,7 +776,7 @@ export class SfuSession {
     this._peerMetadata.delete(peerId)
     this._emit('peerleft', { peerId })
 
-    if (this._edgeSessions.size === 0) {
+    if (!reset && this._edgeSessions.size === 0) {
       this._emit('roomempty', undefined as never)
     }
   }

@@ -136,10 +136,8 @@ export class EdgeSession extends TypedEmitter<EdgeSessionEventMap> {
   private _destroyed = false
 
   // Perfect negotiation state
-  private _makingOffer = false
   private _polite: boolean
   private _ignoreOffer = false
-  private _settingRemoteAnswer = false
   private _pendingIce: RTCIceCandidateInit[] = []
   private _messageChain: Promise<void> = Promise.resolve()
 
@@ -651,17 +649,18 @@ export class EdgeSession extends TypedEmitter<EdgeSessionEventMap> {
     }
 
     // Perfect negotiation: create offer when new tracks are added
-    pc.onnegotiationneeded = async () => {
-      if (this._destroyed || !this._transport || !this._opts.autoNegotiate) {
-        return
-      }
+    pc.onnegotiationneeded = () => {
+      // SLD и входящие offer/answer не должны обгонять друг друга, особенно
+      // при одновременной повторной публикации после восстановления сигналинга.
+      this._messageChain = this._messageChain.then(async () => {
+        if (this._destroyed || !this._transport || !this._opts.autoNegotiate || pc.signalingState !== 'stable') {
+          return
+        }
 
-      try {
-        this._makingOffer = true
         await this._ensureIceConfiguration()
         this._ensureDataChannel()
         await pc.setLocalDescription()
-        if (this._transport && pc.localDescription) {
+        if (!this._destroyed && pc.localDescription?.type === 'offer') {
           this._transport.send({
             type: 'offer',
             payload: { sdp: pc.localDescription.sdp, type: pc.localDescription.type },
@@ -669,11 +668,9 @@ export class EdgeSession extends TypedEmitter<EdgeSessionEventMap> {
             to: this.targetPeerId ?? undefined,
           })
         }
-      } catch (err) {
+      }).catch((err) => {
         this.emit('error', { reason: `negotiationneeded: ${err}` })
-      } finally {
-        this._makingOffer = false
-      }
+      })
     }
 
     // State change отслеживание
@@ -757,9 +754,7 @@ export class EdgeSession extends TypedEmitter<EdgeSessionEventMap> {
       case 'offer': {
         await this._ensureIceConfiguration()
         // Perfect negotiation — glare handling
-        const readyForOffer = !this._makingOffer &&
-          (this._pc.signalingState === 'stable' || this._settingRemoteAnswer)
-        const offerCollision = !readyForOffer
+        const offerCollision = this._pc.signalingState !== 'stable'
         this._ignoreOffer = offerCollision && !this._polite
         if (this._ignoreOffer) {
           // Impolite peer игнорирует offer при коллизии
@@ -769,7 +764,17 @@ export class EdgeSession extends TypedEmitter<EdgeSessionEventMap> {
         const description = msg.payload as RTCSessionDescriptionInit
 
         // Современный WebRTC атомарно откатывает собственный offer при glare.
-        await this._pc.setRemoteDescription(description)
+        try {
+          await this._pc.setRemoteDescription(description)
+        } catch (error) {
+          // Старые реализации WebRTC требуют явного rollback при конфликте.
+          if (!offerCollision || this._pc.signalingState !== 'have-local-offer' ||
+            (error as Error)?.name !== 'InvalidStateError') {
+            throw error
+          }
+          await this._pc.setLocalDescription({ type: 'rollback' })
+          await this._pc.setRemoteDescription(description)
+        }
 
         this._remoteDescriptionSet = true
         await this._flushPendingIce()
@@ -788,15 +793,9 @@ export class EdgeSession extends TypedEmitter<EdgeSessionEventMap> {
 
       case 'answer': {
         const description = msg.payload as RTCSessionDescriptionInit
-        this._settingRemoteAnswer = true
-
-        try {
-          await this._pc.setRemoteDescription(description)
-          this._remoteDescriptionSet = true
-          await this._flushPendingIce()
-        } finally {
-          this._settingRemoteAnswer = false
-        }
+        await this._pc.setRemoteDescription(description)
+        this._remoteDescriptionSet = true
+        await this._flushPendingIce()
 
         break
       }
