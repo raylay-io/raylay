@@ -16,6 +16,7 @@ import { createAudioSink, type AudioSink } from './audio-sink.js'
 import { createAudioLevelMonitor, type AudioLevelMonitor } from './audio-level.js'
 import {
   createRoomIceServerProvider,
+  resolveIceServers,
   type IceServerProvider,
   type IceServerSource,
 } from './ice-servers.js'
@@ -435,16 +436,6 @@ export async function joinCall(options: JoinCallOptions): Promise<CallSession> {
     }
     sfuUrl = endpoints.sfuUrl
 
-    const connected = await connectRaylayClient(
-      endpoints.wsUrl,
-      options.token,
-      options.connectTimeoutMs ?? 10_000,
-    )
-    client = connected.client
-    roomId = roomId ?? connected.roomId
-    peerId = peerId ?? connected.peerId
-    transport = new WsAdapter(client)
-
     // Если явный iceServers не задан, мягко запрашиваем TURN у control plane.
     if (!iceSource && endpoints.httpUrl && options.fetchTurnCredentials !== false) {
       const provider = createRoomIceServerProvider({
@@ -460,6 +451,24 @@ export async function joinCall(options: JoinCallOptions): Promise<CallSession> {
           return []
         }
       }
+    }
+
+    // После авторизации сервер сразу объявляет участника. Пока ожидаем ICE,
+    // можем пропустить первое предложение WebRTC или сообщение о переходе на SFU.
+    try {
+      iceSource = await resolveIceServers(iceSource)
+      const connected = await connectRaylayClient(
+        endpoints.wsUrl,
+        options.token,
+        options.connectTimeoutMs ?? 10_000,
+      )
+      client = connected.client
+      roomId = roomId ?? connected.roomId
+      peerId = peerId ?? connected.peerId
+      transport = new WsAdapter(client)
+    } catch (error) {
+      ownedIceProvider?.destroy()
+      throw error
     }
   }
 

@@ -289,7 +289,6 @@ export class SfuSession {
       return
     }
 
-    this._stopMeshSignalling()
     this._mode = 'sfu'
     const previousPeers = Array.from(this._edgeSessions.keys())
     this._closeMesh()
@@ -300,13 +299,7 @@ export class SfuSession {
         return
       }
 
-      // Сбой доставки одному участнику не должен прерывать переход остальных.
-      try {
-        this._transport?.send({ type: 'mode', payload: { media: 'sfu' }, from: this._peerId, to: peerId })
-      } catch (error) {
-        this._emit('error', { reason: `sfu_escalation_signal: ${error}` })
-      }
-
+      this._announceSfu(peerId)
       this._emit('peerleft', { peerId })
     }
 
@@ -323,6 +316,15 @@ export class SfuSession {
     }
 
     this._emit('modechange', { from: 'mesh', to: 'sfu' })
+  }
+
+  private _announceSfu(peerId: string): void {
+    // Сбой доставки одному участнику не должен прерывать переход остальных.
+    try {
+      this._transport?.send({ type: 'mode', payload: { media: 'sfu' }, from: this._peerId, to: peerId })
+    } catch (error) {
+      this._emit('error', { reason: `sfu_escalation_signal: ${error}` })
+    }
   }
 
   private _closeMesh(): void {
@@ -673,6 +675,16 @@ export class SfuSession {
         return
       }
 
+      // После перехода на SFU комната может снова стать меньше порога.
+      // Новый участник узнаёт текущий режим через исходный сигналинг.
+      if (this._mode === 'sfu') {
+        if (msg.type === 'join' && !this._sfuPeers.has(from)) {
+          this._announceSfu(from)
+        }
+
+        return
+      }
+
       if (msg.type === 'leave') {
         this._removeMeshPeer(from)
 
@@ -686,11 +698,6 @@ export class SfuSession {
           void this._escalateToSfu()
         }
 
-        return
-      }
-
-      // После эскалации mesh-signalling больше не обслуживаем.
-      if (this._mode === 'sfu') {
         return
       }
 

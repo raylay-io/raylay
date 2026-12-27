@@ -241,6 +241,31 @@ describe('meshThreshold', () => {
     }
   })
 
+  test('a late joiner learns that a smaller room is still on SFU', async () => {
+    const { transport, join, handlers } = createSignaling()
+    const sent: SignalingMessage[] = []
+    transport.send = message => sent.push(message)
+    const session = await SfuSession.start({ peerId: 'local', transport, url: sfuUrl })
+    const connect = spyOn(SfuClient.prototype, 'connect').mockResolvedValue(undefined)
+
+    try {
+      join('a')
+      join('b')
+      await Promise.resolve()
+      expect(session.mode).toBe('sfu')
+      expect(session.getPeers()).toEqual([])
+      sent.length = 0
+      join('late')
+      expect(sent).toEqual([{ type: 'mode', from: 'local', to: 'late', payload: { media: 'sfu' } }])
+      expect(session.getPeers()).toEqual([])
+      session.leave()
+      expect(handlers.size).toBe(0)
+    } finally {
+      connect.mockRestore()
+      session.destroy()
+    }
+  })
+
   test('leave cancels the pending SFU transition without notifying other peers', async () => {
     const { transport, join } = createSignaling()
     const sent: SignalingMessage[] = []
