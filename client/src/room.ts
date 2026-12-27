@@ -256,6 +256,9 @@ export class Room {
 
     this._session = session
     this._setupEventForwarding(session)
+    if (!this._isJoinCurrent(generation)) {
+      return
+    }
 
     // Автоматически включаем медиа. _joined поднимаем только после успеха,
     // чтобы ошибка getUserMedia не превратила повторный join() в тихий no-op.
@@ -750,5 +753,13 @@ export class Room {
     session.on('modechange', (data) => this._emit('modechange', data))
     session.on('error', (data) => this._emit('error', data))
     session.on('roomempty', () => this._emit('roomempty', undefined as never))
+
+    // WsAdapter и SFU могут вернуть начальный состав до завершения start().
+    for (const peerId of session.getPeers()) {
+      if (this._session !== session) {
+        break
+      }
+      this._emit('peer.joined', { peerId, streams: [], metadata: session.getPeerMetadata(peerId) })
+    }
   }
 }

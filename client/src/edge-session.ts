@@ -26,7 +26,7 @@
 
 import type { IceServerProvider } from './ice-servers.js'
 import { TypedEmitter } from './emitter.js'
-import type { TransportAdapter } from './transport-adapter.js'
+import type { SignalingMessage, TransportAdapter } from './transport-adapter.js'
 import { decodeConnectionInfo, encodeCompactConnectionInfo } from './connection-info.js'
 
 // ─── Типы ───────────────────────────────────────────────────────────────────
@@ -209,14 +209,17 @@ export class EdgeSession extends TypedEmitter<EdgeSessionEventMap> {
     this._iceServerProvider?.on('refresh', this._onIceRefresh)
     this._iceServerProvider?.on('error', this._onIceProviderError)
 
-    // Подписка на transport, если передан
-    if (this._transport) {
-      this._transport.onMessage((msg) => {
-        this._messageChain = this._messageChain.then(() => this._handleTransportMessage(msg)).catch((err) => {
-          this.emit('error', { reason: `transport_msg: ${err}` })
-        })
-      })
+    this._transport?.onMessage(this._onSignal, false)
+  }
+
+  private readonly _onSignal = (msg: SignalingMessage): void => {
+    if (this._destroyed || (msg.to && this.peerId && msg.to !== this.peerId) ||
+      (msg.from && this.targetPeerId && msg.from !== this.targetPeerId)) {
+      return
     }
+    this._messageChain = this._messageChain.then(() => this._handleTransportMessage(msg)).catch((err) => {
+      this.emit('error', { reason: `transport_msg: ${err}` })
+    })
   }
 
   get connectionState(): RTCPeerConnectionState {
@@ -508,6 +511,7 @@ export class EdgeSession extends TypedEmitter<EdgeSessionEventMap> {
       return
     }
     this._destroyed = true
+    this._transport?.offMessage?.(this._onSignal)
     this._iceServerProvider?.off('refresh', this._onIceRefresh)
     this._iceServerProvider?.off('error', this._onIceProviderError)
 
@@ -743,24 +747,9 @@ export class EdgeSession extends TypedEmitter<EdgeSessionEventMap> {
   /**
    * Обработка входящего signalling-сообщения (live mode).
    */
-  private async _handleTransportMessage(msg: {
-    type: string;
-    payload: unknown;
-    from?: string;
-    to?: string;
-  }): Promise<void> {
-    // После close() общая transport-подписка ещё может доставлять сообщения —
-    // игнорируем их, чтобы не трогать закрытый RTCPeerConnection.
+  private async _handleTransportMessage(msg: SignalingMessage): Promise<void> {
+    // close() мог произойти, пока сообщение ждало в очереди.
     if (this._destroyed) {
-      return
-    }
-
-    // Один transport обслуживает несколько mesh-сессий. Чужой directed
-    // signalling не должен обрабатываться всеми RTCPeerConnection.
-    if (msg.to && this.peerId && msg.to !== this.peerId) {
-      return
-    }
-    if (msg.from && this.targetPeerId && msg.from !== this.targetPeerId) {
       return
     }
 
@@ -842,10 +831,6 @@ export class EdgeSession extends TypedEmitter<EdgeSessionEventMap> {
         if (this._opts.autoRestartIce) {
           await this.restartIce()
         }
-        break
-      }
-
-      case 'join': {
         break
       }
     }

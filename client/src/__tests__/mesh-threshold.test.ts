@@ -1,6 +1,8 @@
 import { afterEach, beforeEach, describe, expect, spyOn, test } from 'bun:test'
+import { CallController } from '../call-controller'
 import { joinCall } from '../join-call'
 import { SfuClient } from '../sfu-client'
+import { SfuSession } from '../sfu-session'
 import type { SignalingMessage, TransportAdapter } from '../transport-adapter'
 
 function createSignaling() {
@@ -9,16 +11,23 @@ function createSignaling() {
     onMessage(handler) {
       handlers.add(handler)
     },
+    offMessage(handler) {
+      handlers.delete(handler)
+    },
     send() {},
   }
 
-  function join(from: string) {
+  function emit(message: SignalingMessage) {
     for (const handler of handlers) {
-      handler({ type: 'join', from, payload: { peerId: from } })
+      handler(message)
     }
   }
 
-  return { transport, join }
+  function join(from: string) {
+    emit({ type: 'join', from, payload: { peerId: from } })
+  }
+
+  return { transport, join, emit, handlers }
 }
 
 describe('meshThreshold', () => {
@@ -69,6 +78,69 @@ describe('meshThreshold', () => {
     } finally {
       call.leave()
     }
+  })
+
+  test('shared signaling keeps invitations and unrelated messages out of mesh', async () => {
+    const { transport, join, emit, handlers } = createSignaling()
+    const controller = new CallController({ selfId: 'local', transport })
+    const session = await SfuSession.start({ transport, peerId: 'local' })
+    const invite = { type: 'call', from: 'caller', payload: { kind: 'invite', callId: 'ring' } } as const
+
+    try {
+      join('local')
+      emit({ type: 'ice', from: 'other', to: 'elsewhere', payload: {} })
+      emit({ ...invite, to: 'elsewhere' })
+      expect(controller.state).toBe('idle')
+      emit({ ...invite, to: 'local' })
+      expect(controller.state).toBe('incoming')
+      expect(session.getPeers()).toEqual([])
+      join('guest')
+      expect(session.getPeers()).toEqual(['guest'])
+      session.leave()
+      join('late')
+      expect(session.getPeers()).toEqual([])
+      expect(handlers.size).toBe(1)
+    } finally {
+      session.destroy()
+      controller.destroy()
+    }
+
+    expect(handlers.size).toBe(0)
+  })
+
+  test('leave ignores late signals from adapters without offMessage', async () => {
+    const { transport, join } = createSignaling()
+    const session = await SfuSession.start({ transport: { ...transport, offMessage: undefined } })
+
+    try {
+      session.leave()
+      join('late')
+      expect(session.getPeers()).toEqual([])
+    } finally {
+      session.destroy()
+    }
+  })
+
+  test('joinCall includes the initial roster and metadata from synchronous signaling', async () => {
+    const { transport, emit } = createSignaling()
+    transport.send = () => emit({ type: 'join', from: 'early', payload: { metadata: { name: 'guest' } } })
+    const call = await joinCall({ ...options, transport })
+
+    try {
+      expect(call.peers).toEqual([{ peerId: 'early', streams: [], metadata: { name: 'guest' } }])
+    } finally {
+      call.leave()
+    }
+  })
+
+  test('failed join releases the partially created session', async () => {
+    const { transport, join, handlers } = createSignaling()
+    transport.send = () => {
+      join('early')
+      throw new Error('send failed')
+    }
+    await expect(joinCall({ ...options, transport })).rejects.toThrow('send failed')
+    expect(handlers.size).toBe(0)
   })
 
   test('auto starts SFU on reaching the configured threshold', async () => {

@@ -103,6 +103,10 @@ export function createTransport(options: CreateTransportOptions): CustomTranspor
       handlers.add(handler)
     },
 
+    offMessage(handler) {
+      handlers.delete(handler)
+    },
+
     send(message) {
       if (destroyed) {
         return

@@ -105,6 +105,10 @@ export interface SfuSessionDebugInfo {
 const DEFAULT_MESH_THRESHOLD = 3
 const MIN_MESH_PARTICIPANTS = 2
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
 // ─── SfuSession ─────────────────────────────────────────────────────────────
 
 export class SfuSession {
@@ -114,6 +118,7 @@ export class SfuSession {
   private _mode: 'mesh' | 'sfu'
   private _meshMaxParticipants: number
   private _transport: TransportAdapter | null = null
+  private _onMeshSignal?: (msg: SignalingMessage) => void
   private _destroyTransportOnClose = false
   private _sfuClient: SfuClient | null = null
   private _sfuUrl = ''
@@ -230,17 +235,17 @@ export class SfuSession {
 
     // Если есть transport и mesh mode, подписываемся на signalling
     if (resolvedMode === 'mesh' && transport) {
-      session._setupMeshSignalling(transport)
-      // Анонсируем своё присутствие — чтобы существующие участники создали EdgeSession
-      const joinPayload: Record<string, unknown> = { peerId }
-      if (session._localMetadata) {
-        joinPayload.metadata = session._localMetadata
+      try {
+        session._setupMeshSignalling(transport)
+        const joinPayload: Record<string, unknown> = { peerId }
+        if (session._localMetadata) {
+          joinPayload.metadata = session._localMetadata
+        }
+        transport.send({ type: 'join', payload: joinPayload, from: peerId })
+      } catch (error) {
+        session.destroy()
+        throw error
       }
-      transport.send({
-        type: 'join',
-        payload: joinPayload,
-        from: peerId,
-      })
     }
 
     return session
@@ -422,6 +427,11 @@ export class SfuSession {
     }
   }
 
+  /** Метаданные из join-сигнала участника текущей mesh-сессии. */
+  getPeerMetadata(peerId: string): Record<string, unknown> | undefined {
+    return this._peerMetadata.get(peerId) ?? undefined
+  }
+
   /**
    * Получить список peerId текущих участников звонка.
    */
@@ -573,6 +583,9 @@ export class SfuSession {
       return
     }
 
+    this._stopMeshSignalling()
+    this._remoteTracks.clear()
+    this._peerMetadata.clear()
     if (this._mode === 'mesh') {
       for (const session of this._edgeSessions.values()) {
         session.close()
@@ -658,13 +671,18 @@ export class SfuSession {
     // EdgeSession в live-режиме сам обрабатывает offer/answer/ice через transport.
     // Здесь мы только создаём EdgeSession при появлении нового peer
     // и пробрасываем входящие data-сообщения.
-    transport.onMessage((msg: SignalingMessage) => {
-      if (this._destroyed) {
+    this._onMeshSignal = (msg) => {
+      if (this._destroyed || this._state !== 'connected' || msg.type === 'call') {
         return
       }
 
       const from = msg.from
-      if (!from) {
+      if (!from || from === this._peerId) {
+        return
+      }
+      // WsAdapter сохраняет адреса групповой доставки relay-сообщений.
+      const groupRelay = msg.type === 'chat' && (msg.to === 'all' || msg.to === 'host')
+      if (msg.to && msg.to !== this._peerId && !groupRelay) {
         return
       }
 
@@ -688,16 +706,6 @@ export class SfuSession {
         this._emit('message', { from, data: msg.payload })
 
         return
-      }
-
-      // Извлекаем метаданные из join-сигнала
-      if (msg.type === 'join') {
-        const payload = msg.payload as Record<string, unknown> | undefined
-        if (payload?.metadata) {
-          this._peerMetadata.set(from, payload.metadata as Record<string, unknown>)
-        } else {
-          this._peerMetadata.set(from, null)
-        }
       }
 
       // Создаём EdgeSession при получении первого signalling от нового peer
@@ -726,7 +734,9 @@ export class SfuSession {
         this._setupEdgeSessionEvents(session, from)
 
         // Оповещаем о новом участнике с метаданными
-        const metadata = this._peerMetadata.get(from) ?? undefined
+        const payload = msg.type === 'join' ? msg.payload : null
+        const metadata = isRecord(payload) && isRecord(payload.metadata) ? payload.metadata : undefined
+        this._peerMetadata.set(from, metadata ?? null)
         this._emit('peerjoined', {
           peerId: from,
           streams: [],
@@ -740,7 +750,15 @@ export class SfuSession {
 
         this._maybeEscalate()
       }
-    })
+    }
+    transport.onMessage(this._onMeshSignal)
+  }
+
+  private _stopMeshSignalling(): void {
+    if (this._onMeshSignal) {
+      this._transport?.offMessage?.(this._onMeshSignal)
+      this._onMeshSignal = undefined
+    }
   }
 
   private _setupEdgeSessionEvents(session: EdgeSession, peerId: string): void {

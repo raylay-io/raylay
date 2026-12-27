@@ -108,6 +108,10 @@ export class EdgeMesh extends TypedEmitter<EdgeMeshEventMap> {
   private lastLeader: string
   private timer: ReturnType<typeof setInterval>
 
+  private readonly onSignaling = (message: SignalingMessage): void => {
+    void this.receiveServerSignaling(message).catch(error => this.emit('error', { reason: String(error) }))
+  }
+
   constructor(options: EdgeMeshOptions = {}) {
     super()
     this.peerId = options.peerId ?? crypto.randomUUID()
@@ -126,9 +130,7 @@ export class EdgeMesh extends TypedEmitter<EdgeMeshEventMap> {
     this.options = options
     this.lastLeader = this.peerId
     this.timer = setInterval(() => this.tick(), this.heartbeatMs)
-    options.signaling?.onMessage(message => {
-      void this.receiveServerSignaling(message).catch(error => this.emit('error', { reason: String(error) }))
-    })
+    options.signaling?.onMessage(this.onSignaling)
   }
 
   get peers(): string[] {
@@ -269,6 +271,7 @@ export class EdgeMesh extends TypedEmitter<EdgeMeshEventMap> {
     }
     this.flood(this.packet('leave', null))
     this.closed = true
+    this.options.signaling?.offMessage?.(this.onSignaling)
     clearInterval(this.timer)
 
     for (const link of [...this.links.values(), ...this.pending.values()]) {
