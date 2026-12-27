@@ -69,6 +69,41 @@ class SubscriptionAborted extends Error {
   }
 }
 
+/** SFU присылает строку, сторонний сигналинг может передать RTCIceCandidateInit. */
+function parseIceCandidate(value: unknown): RTCIceCandidateInit | null {
+  if (typeof value === 'string') {
+    return { candidate: value }
+  }
+  if (!value || typeof value !== 'object' || !('candidate' in value) || typeof value.candidate !== 'string') {
+    return null
+  }
+
+  const candidate: RTCIceCandidateInit = { candidate: value.candidate }
+  if ('sdpMid' in value && typeof value.sdpMid === 'string') {
+    candidate.sdpMid = value.sdpMid
+  }
+  if ('sdpMLineIndex' in value && typeof value.sdpMLineIndex === 'number') {
+    candidate.sdpMLineIndex = value.sdpMLineIndex
+  }
+  if ('usernameFragment' in value && typeof value.usernameFragment === 'string') {
+    candidate.usernameFragment = value.usernameFragment
+  }
+
+  return candidate
+}
+
+async function addRemoteCandidate(pc: RTCPeerConnection, candidate: RTCIceCandidateInit): Promise<void> {
+  // Строка не содержит MID. После SDP answer берём первый активный MID BUNDLE.
+  if (candidate.sdpMid == null && candidate.sdpMLineIndex == null) {
+    const mid = pc.remoteDescription?.sdp.match(/^a=group:BUNDLE[ \t]+(\S+)/m)?.[1]
+    candidate = mid ? { ...candidate, sdpMid: mid } : { ...candidate, sdpMLineIndex: 0 }
+  }
+
+  try {
+    await pc.addIceCandidate(candidate)
+  } catch { /* После пересборки транспорта кандидат может относиться к прошлому соединению. */ }
+}
+
 // ─── SfuClient ──────────────────────────────────────────────────────────────
 
 /**
@@ -1004,10 +1039,10 @@ export class SfuClient extends TypedEmitter<SfuClientEventMap> {
         }
 
         try {
-          await pending.pc.setRemoteDescription(new RTCSessionDescription({
+          await pending.pc.setRemoteDescription({
             type: 'answer',
             sdp: typeof msg.sdp === 'string' ? msg.sdp : (msg.sdp as RTCSessionDescriptionInit).sdp ?? '',
-          }))
+          })
           await this._flushPendingIce(pending.pc)
           if (this._pendingPublish !== pending) {
             break
@@ -1061,10 +1096,10 @@ export class SfuClient extends TypedEmitter<SfuClientEventMap> {
         }
 
         try {
-          await pc.setRemoteDescription(new RTCSessionDescription({
+          await pc.setRemoteDescription({
             type: 'answer',
             sdp: typeof sdp === 'string' ? sdp : (sdp as RTCSessionDescriptionInit).sdp ?? '',
-          }))
+          })
           await this._flushPendingIce(pc)
           if (this._pendingSubscriptions.get(targetPeerId) === pending) {
             this._settleSubscription(targetPeerId)
@@ -1089,24 +1124,20 @@ export class SfuClient extends TypedEmitter<SfuClientEventMap> {
       }
 
       case 'sfu:ice': {
-        const candidate = msg.candidate as RTCIceCandidateInit
-        const transport = msg.transport as string
-        const targetPeerId = msg.targetPeerId as string
-        const pc = transport === 'publisher'
-          ? this._publisherPc
-          : this._subscriberPcs.get(targetPeerId)
-
+        const candidate = parseIceCandidate(msg.candidate)
+        let pc: RTCPeerConnection | null | undefined
+        if (msg.transport === 'publisher') {
+          pc = this._publisherPc
+        } else if (msg.transport === 'subscriber' && typeof msg.targetPeerId === 'string') {
+          pc = this._subscriberPcs.get(msg.targetPeerId)
+        }
         if (pc && candidate) {
           if (!pc.remoteDescription) {
             const queue = this._pendingIce.get(pc) ?? []
             queue.push(candidate)
             this._pendingIce.set(pc, queue)
           } else {
-            try {
-              await pc.addIceCandidate(candidate)
-            } catch {
-              // ignore stale candidate
-            }
+            await addRemoteCandidate(pc, candidate)
           }
         }
         break
@@ -1122,11 +1153,7 @@ export class SfuClient extends TypedEmitter<SfuClientEventMap> {
     this._pendingIce.delete(pc)
 
     for (const candidate of queue) {
-      try {
-        await pc.addIceCandidate(candidate)
-      } catch {
-        // ignore stale candidate
-      }
+      await addRemoteCandidate(pc, candidate)
     }
   }
 
