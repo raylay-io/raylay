@@ -109,6 +109,26 @@ describe('meshThreshold', () => {
     expect(handlers.size).toBe(0)
   })
 
+  test('a departure frees one slot before media starts, duplicate leave is harmless', async () => {
+    const { transport, join, emit } = createSignaling()
+    const call = await joinCall({ ...options, transport, meshThreshold: 4 })
+    const left: string[] = []
+    call.on('peer.left', ({ peerId }) => left.push(peerId))
+
+    try {
+      join('a')
+      join('b')
+      join('c')
+      emit({ type: 'leave', from: 'b', payload: {} })
+      emit({ type: 'leave', from: 'b', payload: {} })
+      join('d')
+      expect(call.peers.map(peer => peer.peerId)).toEqual(['a', 'c', 'd'])
+      expect(left).toEqual(['b'])
+    } finally {
+      call.leave()
+    }
+  })
+
   test('leave ignores late signals from adapters without offMessage', async () => {
     const { transport, join } = createSignaling()
     const session = await SfuSession.start({ transport: { ...transport, offMessage: undefined } })

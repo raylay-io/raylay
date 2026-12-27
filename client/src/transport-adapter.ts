@@ -9,14 +9,14 @@ import type { RaylayClient } from './client.js'
 // ─── Типы ───────────────────────────────────────────────────────────────────
 
 export interface SignalingMessage {
-  type: 'offer' | 'answer' | 'ice' | 'reconnect' | 'chat' | 'join' | 'call' | 'mode';
+  type: typeof SIGNALING_TYPES[number];
   payload: unknown;
   from?: string;
   to?: string;
 }
 
 /** Полный перечень типов сигнальных сообщений транспорта. */
-export const SIGNALING_TYPES = ['offer', 'answer', 'ice', 'reconnect', 'chat', 'join', 'call', 'mode'] as const
+export const SIGNALING_TYPES = ['offer', 'answer', 'ice', 'reconnect', 'chat', 'join', 'leave', 'call', 'mode'] as const
 
 /**
  * Проверить, что произвольные входящие данные — сигнальное сообщение Raylay.
@@ -89,7 +89,16 @@ export class WsAdapter implements TransportAdapter {
   private _onSignaling: ((raw: Record<string, unknown>) => void) | null = null
   private _onRelay: ((raw: { from: string; target: string; payload: Record<string, unknown> }) => void) | null = null
   private _onBroadcast: ((raw: { from: string; payload: Record<string, unknown> }) => void) | null = null
-  private _onPeerJoin: ((raw: { peerId: string }) => void) | null = null
+
+  // В edge-комнатах relay недоступен, источником состава служат события сервера.
+  private readonly _onPeerJoin = ({ peerId }: { peerId: string }): void => {
+    this._emit({ type: 'join', from: peerId, payload: { peerId } })
+  }
+
+  // Выход подтверждает сервер. Не принимаем его из произвольного relay.
+  private readonly _onPeerLeave = ({ peerId }: { peerId: string }): void => {
+    this._emit({ type: 'leave', from: peerId, payload: { peerId } })
+  }
 
   constructor(client: RaylayClient) {
     this._client = client
@@ -168,15 +177,8 @@ export class WsAdapter implements TransportAdapter {
     }
     this._client.on('broadcast', this._onBroadcast as ((data: unknown) => void))
 
-    // Mesh sessions need synthetic join events in edge rooms, where broadcast/relay is unavailable.
-    this._onPeerJoin = (raw) => {
-      this._emit({
-        type: 'join',
-        payload: { peerId: raw.peerId },
-        from: raw.peerId,
-      })
-    }
-    this._client.on('peer:join', this._onPeerJoin as ((data: unknown) => void))
+    this._client.on('peer:join', this._onPeerJoin)
+    this._client.on('peer:leave', this._onPeerLeave)
   }
 
   send(msg: SignalingMessage): void {
@@ -249,10 +251,8 @@ export class WsAdapter implements TransportAdapter {
       this._client.off('broadcast', this._onBroadcast as ((data: unknown) => void))
       this._onBroadcast = null
     }
-    if (this._onPeerJoin) {
-      this._client.off('peer:join', this._onPeerJoin as ((data: unknown) => void))
-      this._onPeerJoin = null
-    }
+    this._client.off('peer:join', this._onPeerJoin)
+    this._client.off('peer:leave', this._onPeerLeave)
     this._subscribed = false
   }
 

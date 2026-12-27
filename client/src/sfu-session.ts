@@ -673,6 +673,12 @@ export class SfuSession {
         return
       }
 
+      if (msg.type === 'leave') {
+        this._removeMeshPeer(from)
+
+        return
+      }
+
       // Координированная эскалация: кто-то из участников переходит в SFU.
       if (msg.type === 'mode') {
         const payload = msg.payload as { media?: string } | undefined
@@ -751,6 +757,23 @@ export class SfuSession {
     }
   }
 
+  /** Выход по сигналингу и закрытие WebRTC могут прийти в любом порядке. */
+  private _removeMeshPeer(peerId: string): void {
+    const session = this._edgeSessions.get(peerId)
+    if (!session) {
+      return
+    }
+    this._edgeSessions.delete(peerId)
+    session.close()
+    this._remoteTracks.delete(peerId)
+    this._peerMetadata.delete(peerId)
+    this._emit('peerleft', { peerId })
+
+    if (this._edgeSessions.size === 0) {
+      this._emit('roomempty', undefined as never)
+    }
+  }
+
   private _setupEdgeSessionEvents(session: EdgeSession, peerId: string): void {
     session.on('track', (event) => {
       const trackEvent: SfuTrackEvent = {
@@ -778,20 +801,8 @@ export class SfuSession {
     session.on('connectionstatechange', (state) => {
       this._emit('peerconnectionstatechange', { peerId, state })
 
-      if (state === 'failed' || state === 'closed') {
-        if (this._edgeSessions.get(peerId) !== session) {
-          return
-        }
-        this._edgeSessions.delete(peerId)
-        session.close()
-        this._remoteTracks.delete(peerId)
-        this._peerMetadata.delete(peerId)
-        this._emit('peerleft', { peerId })
-
-        // Если никого не осталось — комната пуста
-        if (this._edgeSessions.size === 0) {
-          this._emit('roomempty', undefined as never)
-        }
+      if ((state === 'failed' || state === 'closed') && this._edgeSessions.get(peerId) === session) {
+        this._removeMeshPeer(peerId)
       }
     })
 

@@ -302,20 +302,26 @@ Allows `EdgeSession` and `SfuSession` to work with any transport:
 
 ```typescript
 interface TransportAdapter {
-  onMessage(handler: (msg: SignalingMessage) => void): void;
+  onMessage(handler: (msg: SignalingMessage) => void, replayPeers?: boolean): void;
+  offMessage?(handler: (msg: SignalingMessage) => void): void;
   send(msg: SignalingMessage): void;
   destroy?(): void;
 }
 ```
 
+Implement `offMessage` to release individual listeners when a call ends on a
+shared transport. If the adapter keeps a roster, it can replay current peers as
+`join` events on subscription. Skip that replay when `replayPeers` is false.
+
 ### SignalingMessage types
 
-`'offer' | 'answer' | 'ice' | 'reconnect' | 'chat' | 'join' | 'call' | 'mode'`
+`'offer' | 'answer' | 'ice' | 'reconnect' | 'chat' | 'join' | 'leave' | 'call' | 'mode'`
 
 - `offer` / `answer` / `ice` — WebRTC signaling
 - `reconnect` — ICE restart request
 - `chat` — data messages (generic fallback when DataChannel is unavailable)
 - `join` — mesh room presence announcement
+- `leave` — incoming departure confirmed by the backend. `WsAdapter` derives it from `peer:leave`.
 - `call` — `CallController` invite/accept/decline/busy/hangup frames
 - `mode` — mesh/SFU escalation coordination
 
@@ -334,6 +340,7 @@ const transport = new WsAdapter(client);
 ```typescript
 const chatAdapter: TransportAdapter = {
   onMessage: (handler) => socket.on('media:signal', handler),
+  offMessage: (handler) => socket.off('media:signal', handler),
   send: (msg) => socket.emit('media:signal', msg),
 };
 ```

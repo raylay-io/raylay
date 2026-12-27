@@ -44,6 +44,9 @@ One new message kind. Its rules:
 3. **Server-assigned sender.** Fill `from` from the authenticated session, never
    from the request body. Otherwise identity in a call is trivially spoofable.
 4. **Join/leave notifications** for the room, delivered on the same channel.
+   Forward a confirmed departure as `{ type: 'leave', from: peerId, payload: {} }`
+   to free the slot even when the peer never published media. `WsAdapter`
+   does this automatically. The backend supplies the departing peer's ID.
 5. **Authorization** — who may start a call at all is your domain logic.
 6. **Short-lived TURN credentials.** See [TURN/STUN](./turn.md). This is the only
    real infrastructure work; without it, calls fail behind NAT in ways that are
