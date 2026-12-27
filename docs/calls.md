@@ -242,11 +242,12 @@ const call = await joinCall({
 });
 ```
 
-- Without an SFU URL, six participants can use mesh. When a seventh tries
+- In `mesh` mode or without an SFU URL, six participants can use mesh. When a seventh tries
   to connect, a full client emits an `error` with reason
   `mesh_capacity_exceeded` and keeps its existing connections.
 - With a transport and an SFU URL, `auto` starts the switch to the SFU
-  **when the sixth participant joins**.
+  **when the sixth participant joins**. If the connection fails, the client
+  reports `sfu_escalation` and keeps the existing mesh connections.
 
 The SDK applies the limit locally. Enforce room capacity on your signaling
 backend as well to prevent different clients from accepting different peers.

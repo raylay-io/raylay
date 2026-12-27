@@ -143,23 +143,78 @@ describe('meshThreshold', () => {
     expect(handlers.size).toBe(0)
   })
 
-  test('auto starts SFU on reaching the configured threshold', async () => {
-    const { transport, join } = createSignaling()
+  const sfuUrl = 'wss://example.com/media'
+
+  test('explicit mesh stays direct even if an SFU endpoint is available', async () => {
+    const { transport, join, emit } = createSignaling()
+    const call = await joinCall({ ...options, transport, mode: 'mesh', sfuUrl })
     const connect = spyOn(SfuClient.prototype, 'connect').mockResolvedValue(undefined)
-    const call = await joinCall({ ...options, transport, meshThreshold: 4, sfuUrl: 'wss://example.com/media' })
+
+    try {
+      join('a')
+      join('b')
+      emit({ type: 'mode', from: 'a', payload: { media: 'sfu' } })
+      join('c')
+      expect(connect).not.toHaveBeenCalled()
+      expect(call.peers.map(peer => peer.peerId)).toEqual(['a', 'b'])
+    } finally {
+      connect.mockRestore()
+      call.leave()
+    }
+  })
+
+  test('auto keeps mesh on failure and accepts the SFU roster on retry', async () => {
+    const { transport, join, emit } = createSignaling()
+    const call = await joinCall({ ...options, transport, meshThreshold: 4, sfuUrl })
+    const connect = spyOn(SfuClient.prototype, 'connect')
+      .mockRejectedValueOnce(new Error('offline'))
+      .mockResolvedValue(undefined)
+    const roster = spyOn(SfuClient.prototype, 'getPeers').mockReturnValue([{ peerId: 'a', tracks: [] }])
+    const errors: string[] = []
+    call.on('error', ({ reason }) => errors.push(reason))
 
     try {
       join('a')
       join('b')
       expect(connect).not.toHaveBeenCalled()
-      expect(call.peers).toHaveLength(2)
       join('c')
       await Promise.resolve()
-      expect(connect).toHaveBeenCalledTimes(1)
+      expect(errors).toEqual([expect.stringContaining('offline')])
+      expect(call.room.session?.mode).toBe('mesh')
+      expect(call.peers.map(peer => peer.peerId)).toEqual(['a', 'b', 'c'])
+
+      emit({ type: 'mode', from: 'a', payload: { media: 'sfu' } })
+      await Promise.resolve()
+      expect(connect).toHaveBeenCalledTimes(2)
       expect(call.room.session?.mode).toBe('sfu')
+      expect(call.peers.map(peer => peer.peerId)).toEqual(['a'])
+      expect(call.room.session?.getDebugInfo().peerCount).toBe(1)
     } finally {
-      call.leave()
       connect.mockRestore()
+      roster.mockRestore()
+      call.leave()
+    }
+  })
+
+  test('leave cancels the pending SFU transition without notifying other peers', async () => {
+    const { transport, join } = createSignaling()
+    const sent: SignalingMessage[] = []
+    transport.send = message => sent.push(message)
+    const session = await SfuSession.start({ transport, url: sfuUrl })
+    const connect = spyOn(SfuClient.prototype, 'connect').mockResolvedValue(undefined)
+
+    try {
+      join('a')
+      join('b')
+      expect(connect).toHaveBeenCalledTimes(1)
+      session.leave()
+      await Promise.resolve()
+      expect(session.state).toBe('disconnected')
+      expect(session.mode).toBe('mesh')
+      expect(sent.map(message => message.type)).toEqual(['join'])
+    } finally {
+      connect.mockRestore()
+      session.destroy()
     }
   })
 })

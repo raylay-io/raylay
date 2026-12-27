@@ -53,7 +53,7 @@ export interface RoomOptions {
   mode?: 'auto' | 'mesh' | 'sfu';
   /**
    * Число участников mesh, включая себя (минимум 2, по умолчанию 3).
-   * С URL SFU переход начинается при достижении порога, без него это максимум.
+   * В auto с URL SFU это порог перехода, в чистом mesh — максимум.
    */
   meshThreshold?: number;
   /** Включить камеру при join (по умолч. false) */

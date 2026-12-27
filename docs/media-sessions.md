@@ -85,7 +85,7 @@ the caller.
 
 SfuSession is the lower-level media session. Prefer `Room` for new code.
 Automatically selects the mode:
-- **Mesh** (transport, no server URL) — P2P via EdgeSession. Past the threshold
+- **Mesh** (transport, `mode: 'mesh'` ignores the SFU URL) — P2P via EdgeSession. Past the threshold
   it emits `mesh_capacity_exceeded` and requires an SFU.
 - **SFU** (server URL) — roster, auto-subscribe to published tracks, RTP/RTCP
   forwarding and trickle ICE; TURN is handed out as short-lived credentials.
