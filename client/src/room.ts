@@ -51,7 +51,10 @@ export interface RoomOptions {
   iceServers?: IceServerSource;
   /** Режим: auto | mesh | sfu */
   mode?: 'auto' | 'mesh' | 'sfu';
-  /** Максимум участников в P2P mesh, включая локального peer (по умолч. 3) */
+  /**
+   * Число участников mesh, включая себя (минимум 2, по умолчанию 3).
+   * С URL SFU переход начинается при достижении порога, без него это максимум.
+   */
   meshThreshold?: number;
   /** Включить камеру при join (по умолч. false) */
   autoCamera?: boolean;
@@ -98,7 +101,7 @@ export class Room {
     token: string;
     iceServers: IceServerSource | undefined;
     mode: 'auto' | 'mesh' | 'sfu';
-    meshThreshold: number;
+    meshThreshold: number | undefined;
     autoCamera: boolean;
     autoMic: boolean;
     destroyTransportOnClose: boolean;
@@ -130,7 +133,7 @@ export class Room {
       token: options.token ?? '',
       iceServers: options.iceServers,
       mode: options.mode ?? ('auto' as const),
-      meshThreshold: options.meshThreshold ?? 3,
+      meshThreshold: options.meshThreshold,
       autoCamera: options.autoCamera ?? false,
       autoMic: options.autoMic ?? false,
       destroyTransportOnClose: options.destroyTransportOnClose ?? false,

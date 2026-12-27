@@ -56,7 +56,10 @@ export interface JoinCallOptions {
   detectSpeaking?: boolean;
   /** Режим медиа: auto | mesh | sfu (по умолч. auto). */
   mode?: 'auto' | 'mesh' | 'sfu';
-  /** Максимум участников в P2P mesh до эскалации в SFU. */
+  /**
+   * Число участников mesh, включая себя (минимум 2, по умолчанию 3).
+   * С URL SFU переход начинается при достижении порога, без него это максимум.
+   */
   meshThreshold?: number;
   /** ICE-серверы: статический массив, IceServerProvider или async-функция. */
   iceServers?: IceServerSource;

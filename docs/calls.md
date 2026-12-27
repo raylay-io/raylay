@@ -227,9 +227,32 @@ function CallScreen({ transport, myUserId, peerUserId }) {
 For other frameworks, `createRoomStore(room)` gives the same snapshot with a
 plain `subscribe` / `getSnapshot` pair.
 
-## Limits
+## Choosing a mesh limit
 
-Group calls run as a P2P mesh up to `meshThreshold` participants by default,
-including yourself. With an SFU URL configured, `auto` mode escalates the call
-to the server-side SFU once the room passes that threshold — see
-[Media sessions](./media-sessions.md).
+`meshThreshold` counts everyone in the call, including you. It defaults to
+**3**. Set the same value for every participant when joining a call.
+For example, to allow six participants over your own transport:
+
+```typescript
+const call = await joinCall({
+  roomId: callId,
+  peerId: myUserId,
+  transport,
+  meshThreshold: 6,
+});
+```
+
+- Without an SFU URL, six participants can use mesh. When a seventh tries
+  to connect, a full client emits an `error` with reason
+  `mesh_capacity_exceeded` and keeps its existing connections.
+- With a transport and an SFU URL, `auto` starts the switch to the SFU
+  **when the sixth participant joins**.
+
+The SDK applies the limit locally. Enforce room capacity on your signaling
+backend as well to prevent different clients from accepting different peers.
+
+Each participant sends a copy of their media to every other participant.
+Going from three to six people increases each sender's outgoing streams
+from two to five. Test upload bandwidth and CPU on your target devices
+with cameras enabled before raising the limit for video calls.
+See [Media sessions](./media-sessions.md) for SFU configuration.

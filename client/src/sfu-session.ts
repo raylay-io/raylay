@@ -5,12 +5,11 @@
  * Выбор режима:
  * - mode: 'sfu' → SFU (через SfuClient)
  * - mode: 'mesh' → Mesh (N × EdgeSession)
- * - mode: 'auto' → Mesh для 1:1; при росте комнаты выше meshThreshold
- *   автоматически эскалирует в SFU, если передан url. Без transport-а и с
- *   url — сразу SFU.
+ * - mode: 'auto' → Mesh с переходом на SFU при достижении meshThreshold,
+ *   если передан url. Если есть только url, сразу используется SFU.
  *
  * В P2P mesh ограничение по умолчанию — три участника (локальный и два
- * удалённых). Большее число переводит звонок на SFU.
+ * удалённых).
  *
  * @example
  * ```ts
@@ -40,7 +39,10 @@ export interface SfuSessionStartOptions {
   peerId?: string;
   iceServers?: RTCIceServer[];
   mode?: 'auto' | 'mesh' | 'sfu';
-  /** Максимум участников в P2P mesh, включая локального peer (2–3). */
+  /**
+   * Число участников mesh, включая себя (минимум 2, по умолчанию 3).
+   * С URL SFU переход начинается при достижении порога, без него это максимум.
+   */
   meshThreshold?: number;
   /** Произвольные метаданные о себе (пробрасываются в peerjoined другим участникам) */
   metadata?: Record<string, unknown>;
@@ -102,7 +104,6 @@ export interface SfuSessionDebugInfo {
 
 const DEFAULT_MESH_THRESHOLD = 3
 const MIN_MESH_PARTICIPANTS = 2
-const MAX_MESH_PARTICIPANTS = 3
 
 // ─── SfuSession ─────────────────────────────────────────────────────────────
 
@@ -170,10 +171,10 @@ export class SfuSession {
     const mode = options.mode ?? 'auto'
     const peerId = options.peerId ?? `peer_${Date.now()}`
     const roomId = options.roomId ?? `room_${Date.now()}`
-    const meshMaxParticipants = Math.min(
-      MAX_MESH_PARTICIPANTS,
-      Math.max(MIN_MESH_PARTICIPANTS, options.meshThreshold ?? DEFAULT_MESH_THRESHOLD),
-    )
+    const threshold = options.meshThreshold ?? DEFAULT_MESH_THRESHOLD
+    const meshMaxParticipants = Number.isFinite(threshold)
+      ? Math.max(MIN_MESH_PARTICIPANTS, Math.floor(threshold))
+      : DEFAULT_MESH_THRESHOLD
 
     const transport: TransportAdapter | null = options.transport ?? null
     const sfuUrl = options.url ?? ''
@@ -248,7 +249,7 @@ export class SfuSession {
   // ── Mode escalation ─────────────────────────────────────────────────────
 
   /**
-   * Перейти из mesh в SFU, когда комната выросла выше порога.
+   * Перейти из mesh в SFU, когда комната достигла порога.
    * Локальные стримы перепубликуются, удалённые треки придут из roster.
    */
   private async _escalateToSfu(): Promise<void> {
@@ -319,7 +320,7 @@ export class SfuSession {
   }
 
   /**
-   * Проверить, не пора ли эскалировать: порог mesh превышен.
+   * Проверить, не пора ли эскалировать: порог mesh достигнут.
    */
   private _maybeEscalate(): void {
     if (this._mode !== 'mesh' || this._escalating || !this._sfuUrl) {

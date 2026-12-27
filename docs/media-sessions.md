@@ -2,7 +2,8 @@
 
 Raylay provides signalling, mesh P2P media and a server-side SFU for group
 calls. `Room` exposes one API for both 1-on-1 and conferences: **auto** mode
-starts on mesh and escalates to SFU when the room grows past `meshThreshold`.
+starts on mesh when a transport is available and switches to a configured SFU
+when the room reaches `meshThreshold`.
 The SFU routes RTP/RTCP, auto-subscribes participants to published tracks and
 uses trickle ICE with TURN. The remaining gate before calling it
 production-grade is browser end-to-end verification across NAT; see
@@ -91,6 +92,12 @@ Automatically selects the mode:
 - **auto** (default) — mesh while small, then escalates to SFU once participants
   reach `meshThreshold` and a URL is available. Listen to `modechange` to update
   the UI.
+
+`joinCall`, `Room` and `SfuSession.start` accept the same `meshThreshold`
+option. It includes the local participant and defaults to **3**. Finite values
+are rounded down with a minimum of **2**. Non-finite values use the default.
+There is no fixed upper limit in the SDK. See [Choosing a mesh limit](./calls.md#choosing-a-mesh-limit)
+for an example and guidance on sizing.
 
 ### Mesh mode (P2P, no server)
 

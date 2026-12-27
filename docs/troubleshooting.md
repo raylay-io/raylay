@@ -45,8 +45,8 @@ Presence has its own `get-presence` request and `presence-list` response. It is 
 
 - Supply a working `TransportAdapter`; room and peer IDs alone do not perform signaling.
 - Configure STUN/TURN. Direct ICE paths often fail across restrictive or symmetric NAT.
-- Keep mesh groups small. The default threshold is three participants including the local participant.
-- With an SFU URL configured, `auto` mode escalates an active mesh to the SFU once the room passes the threshold. Without a URL the threshold only surfaces an error.
+- Check [`meshThreshold`](./calls.md#choosing-a-mesh-limit) on all clients. The default is three participants including yourself.
+- With an SFU URL configured, `auto` mode escalates an active mesh to the SFU when the room reaches the threshold. Without an SFU URL, a full client rejects additional peers with `mesh_capacity_exceeded`.
 
 ## Edge data channel never opens
 
