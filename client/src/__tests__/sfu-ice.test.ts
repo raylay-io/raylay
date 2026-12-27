@@ -79,3 +79,65 @@ test('SFU trickle ICE resolves the BUNDLE mid after the answer and preserves exp
     }
   }
 })
+
+test('SfuClient coalesces back-to-back audio and video track-published into a single subscribe', async () => {
+  const subscribes: Array<{ targetPeerId: string; trackIds: string[] }> = []
+  const done = Promise.withResolvers<void>()
+  const original = Object.getOwnPropertyDescriptor(globalThis, 'RTCPeerConnection')
+
+  class Subscriber {
+    addTransceiver() {}
+    createOffer() {
+      return { type: 'offer', sdp: 'offer' }
+    }
+    setLocalDescription() {}
+    setRemoteDescription() {}
+    addIceCandidate() {}
+    close() {}
+  }
+
+  const server = Bun.serve({
+    hostname: '127.0.0.1',
+    port: 0,
+    fetch(request, server) {
+      if (!server.upgrade(request)) {
+        return new Response(null, { status: 400 })
+      }
+    },
+    websocket: {
+      message(socket, raw) {
+        const { type, requestId, targetPeerId, trackIds } = JSON.parse(String(raw))
+        if (type === 'sfu:join') {
+          socket.send(JSON.stringify({ type: 'sfu:ready', peerId: 'local', peers: [] }))
+          socket.send(JSON.stringify({ type: 'sfu:peer-joined', peerId: 'remote' }))
+          socket.send(JSON.stringify({ type: 'sfu:track-published', peerId: 'remote', trackId: 't-audio', kind: 'audio' }))
+          setTimeout(() => {
+            socket.send(JSON.stringify({ type: 'sfu:track-published', peerId: 'remote', trackId: 't-video', kind: 'video' }))
+          }, 10)
+        } else if (type === 'sfu:subscribe') {
+          subscribes.push({ targetPeerId, trackIds })
+          socket.send(JSON.stringify({ type: 'sfu:subscribed', targetPeerId, requestId, sdp: 'v=0\r\n' }))
+          setTimeout(() => done.resolve(), 100)
+        }
+      },
+    },
+  })
+  Object.defineProperty(globalThis, 'RTCPeerConnection', { configurable: true, value: Subscriber })
+  const client = new SfuClient({ url: 'ws://127.0.0.1:' + server.port })
+
+  try {
+    await client.connect()
+    await done.promise
+    expect(subscribes).toEqual([
+      { targetPeerId: 'remote', trackIds: ['t-audio', 't-video'] },
+    ])
+  } finally {
+    client.destroy()
+    server.stop(true)
+    if (original) {
+      Object.defineProperty(globalThis, 'RTCPeerConnection', original)
+    } else {
+      Reflect.deleteProperty(globalThis, 'RTCPeerConnection')
+    }
+  }
+})

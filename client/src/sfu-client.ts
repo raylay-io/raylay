@@ -136,6 +136,7 @@ export class SfuClient extends TypedEmitter<SfuClientEventMap> {
   // Сериализация negotiate-операций, чтобы publish/renegotiation не гонялись.
   private _publishChain: Promise<void> = Promise.resolve()
   private _subscriptionChains = new Map<string, Promise<void>>()
+  private _subscriptionTimers = new Map<string, ReturnType<typeof setTimeout>>()
   // Ответ на текущий subscribe: следующая пересборка subscriber стартует
   // только после answer, иначе ответ предыдущего набора треков применяется к
   // новому peer connection и браузер отклоняет SDP по порядку m-line'ов.
@@ -737,6 +738,25 @@ export class SfuClient extends TypedEmitter<SfuClientEventMap> {
    * Пересоздаёт subscriber PC при каждом изменении набора треков и ждёт answer
    * текущего offer, прежде чем начинать следующую пересборку.
    */
+  /** Схлопываем серию track-published (audio + video) в один subscribe offer. */
+  private _scheduleSubscription(targetPeerId: string, delayMs = 60): void {
+    if (targetPeerId === this._peerId || this._destroyed) {
+      return
+    }
+    const existing = this._subscriptionTimers.get(targetPeerId)
+    if (existing) {
+      clearTimeout(existing)
+    }
+    const generation = this._generation
+    const timer = setTimeout(() => {
+      this._subscriptionTimers.delete(targetPeerId)
+      if (!this._destroyed && generation === this._generation && this._state === 'connected') {
+        void this._ensureSubscription(targetPeerId)
+      }
+    }, delayMs)
+    this._subscriptionTimers.set(targetPeerId, timer)
+  }
+
   private _ensureSubscription(targetPeerId: string): Promise<void> {
     // Не подписываемся на собственные треки (roster включает себя).
     if (targetPeerId === this._peerId) {
@@ -872,6 +892,11 @@ export class SfuClient extends TypedEmitter<SfuClientEventMap> {
   }
 
   private _removeRemotePeer(peerId: string): void {
+    const timer = this._subscriptionTimers.get(peerId)
+    if (timer) {
+      clearTimeout(timer)
+      this._subscriptionTimers.delete(peerId)
+    }
     this._subscriptionGenerations.set(peerId, (this._subscriptionGenerations.get(peerId) ?? 0) + 1)
     this._subscriptionChains.delete(peerId)
     this._peerTracks.delete(peerId)
@@ -889,6 +914,12 @@ export class SfuClient extends TypedEmitter<SfuClientEventMap> {
   private _closePeerConnections(stopTracks: boolean): void {
     this._generation += 1
     this._publishChain = Promise.resolve()
+
+    for (const timer of this._subscriptionTimers.values()) {
+      clearTimeout(timer)
+    }
+
+    this._subscriptionTimers.clear()
     this._subscriptionChains.clear()
     this._subscriptionGenerations.clear()
     this._producerIds.clear()
@@ -1015,7 +1046,7 @@ export class SfuClient extends TypedEmitter<SfuClientEventMap> {
         }
         this._addRemoteTrack(peerId, trackId, kind === 'audio' ? 'audio' : 'video')
         this.emit('trackpublished', { peerId, trackId, kind: kind === 'audio' ? 'audio' : 'video' })
-        void this._ensureSubscription(peerId)
+        this._scheduleSubscription(peerId)
         break
       }
 
