@@ -251,6 +251,7 @@ export class CallSession extends TypedEmitter<CallSessionEventMap> {
     forward('error')
     forward('roomempty')
     forward('media:state')
+    forward('devicechange')
   }
 
   get roomId(): string {
@@ -304,8 +305,14 @@ export class CallSession extends TypedEmitter<CallSessionEventMap> {
     return this.room.cameraEnabled ? Promise.resolve(this.room.disableCamera()) : this.room.enableCamera()
   }
 
-  switchCamera(): Promise<void> {
-    return this.room.switchCamera()
+  switchCamera(deviceId?: string): Promise<void> {
+    return this.room.switchCamera(deviceId)
+  }
+  switchMic(deviceId?: string): Promise<void> {
+    return this.room.switchMic(deviceId)
+  }
+  listDevices(): Promise<MediaDeviceInfo[]> {
+    return this.room.listDevices()
   }
   sendData(data: unknown): void {
     this.room.sendData(data)

@@ -59,6 +59,11 @@ call.on('speaking', ({ peerId, speaking }) => console.log(peerId, speaking));
 call.leave();
 ```
 
+While the call is active, use `await call.listDevices()` to build input pickers.
+Pass an `audioinput` device ID to `call.switchMic(deviceId)` or a `videoinput`
+ID to `call.switchCamera(deviceId)`. Omit the ID to cycle through available
+inputs. Both methods preserve mute. Refresh the list on `devicechange`.
+
 ### 3. Pair two devices without a server (`EdgeSession`)
 
 ```ts

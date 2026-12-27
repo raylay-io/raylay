@@ -424,6 +424,20 @@ export class EdgeSession extends TypedEmitter<EdgeSessionEventMap> {
     return senders
   }
 
+  /** Сменить источник существующего sender без повторного согласования SDP. */
+  async replaceTrack(oldTrack: MediaStreamTrack, newTrack: MediaStreamTrack): Promise<void> {
+    const sender = this._senders.get(oldTrack.id)
+    if (!sender || this._destroyed) {
+      throw new Error('Published sender unavailable')
+    }
+
+    await sender.replaceTrack(newTrack)
+    if (!this._destroyed && this._senders.get(oldTrack.id) === sender) {
+      this._senders.delete(oldTrack.id)
+      this._senders.set(newTrack.id, sender)
+    }
+  }
+
   /**
    * Отписаться от публикации трека по sender или track.
    */

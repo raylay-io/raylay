@@ -71,7 +71,11 @@ export interface RoomOptions {
 
 // ─── Room Events ─────────────────────────────────────────────────────────────
 
+type InputKind = 'audio' | 'video'
+
 export interface RoomEventMap {
+  /** Изменился список устройств браузера. Обновите его через listDevices(). */
+  'devicechange': void;
   'peer.joined': SfuPeerInfo;
   'peer.left': { peerId: string };
   'peer.video': { peerId: string; enabled: boolean };
@@ -121,8 +125,10 @@ export class Room {
   private _cameraEnabled = false
   private _micEnabled = false
   private _localStream: MediaStream | null = null
-  private _captures = new Map<'audio' | 'video', Promise<void>>()
-  private _switching: Promise<void> | null = null
+  private _captures = new Map<InputKind, Promise<void>>()
+  private _switching = new Map<InputKind, { deviceId?: string; done: Promise<void> }>()
+  private _devices?: MediaDevices
+  private readonly _onDeviceChange = () => this._emit('devicechange', undefined)
 
   private _handlers = new Map<string, Set<(...args: unknown[]) => void>>()
 
@@ -293,6 +299,10 @@ export class Room {
     }
 
     this._joined = true
+    if (typeof navigator !== 'undefined') {
+      this._devices = navigator.mediaDevices
+      this._devices?.addEventListener?.('devicechange', this._onDeviceChange)
+    }
   }
 
   /**
@@ -422,107 +432,109 @@ export class Room {
 
   // ── Media: devices ──────────────────────────────────────────────────────
 
-  /**
-   * Переключить камеру на другое устройство (если доступно).
-   */
-  async switchCamera(): Promise<void> {
+  /** Выбрать камеру по deviceId или перейти к следующей, сохранив mute. */
+  switchCamera(deviceId?: string): Promise<void> {
+    return this._switchInput('video', deviceId)
+  }
+
+  /** Выбрать микрофон по deviceId или перейти к следующему, сохранив mute. */
+  switchMic(deviceId?: string): Promise<void> {
+    return this._switchInput('audio', deviceId)
+  }
+
+  private async _switchInput(kind: InputKind, deviceId?: string): Promise<void> {
     if (this._destroyed) {
       return
     }
-    if (this._switching) {
-      return this._switching
+    if (deviceId !== undefined && !deviceId) {
+      throw new MediaDeviceError('invalid_constraints')
     }
-    const attempt = this._switchCamera(this._joinGeneration)
-    this._switching = attempt
+    const previous = this._switching.get(kind)
+    if (previous && previous.deviceId === deviceId) {
+      return previous.done
+    }
+
+    // Повторный клик объединяем, разные явные запросы выполняем по порядку.
+    // Аудио и видео не блокируют друг друга.
+    const generation = this._joinGeneration
+    const ready = previous ? previous.done.catch(() => {}) : this._captures.get(kind)
+    const done = Promise.resolve(ready).then(() => this._replaceInput(kind, deviceId, generation))
+    this._switching.set(kind, { deviceId, done })
 
     try {
-      await attempt
+      await done
     } finally {
-      if (this._switching === attempt) {
-        this._switching = null
+      if (this._switching.get(kind)?.done === done) {
+        this._switching.delete(kind)
       }
     }
   }
 
-  private async _switchCamera(generation: number): Promise<void> {
-    await this._captures.get('video')
+  private async _replaceInput(kind: InputKind, deviceId: string | undefined, generation: number): Promise<void> {
     if (!this._isJoinCurrent(generation)) {
       return
     }
-    const devices = await this.listDevices()
-    if (!this._isJoinCurrent(generation)) {
-      return
-    }
-    const videoDevices = devices.filter((d) => d.kind === 'videoinput')
-    if (videoDevices.length < 2) {
-      return
-    }
-
-    // Выбираем следующую камеру
-    const current = this._localStream?.getVideoTracks()[0]
-    const deviceId = current?.getSettings?.().deviceId
-    const byId = deviceId ? videoDevices.findIndex(d => d.deviceId === deviceId) : -1
-    // Некоторые источники возвращают идентификатор, которого нет в enumerateDevices().
-    const currentIdx = byId >= 0 ? byId : videoDevices.findIndex(d => d.label === current?.label)
-    const next = videoDevices[(currentIdx + 1) % videoDevices.length]
-
-    // Захват может быть отклонён: рабочая камера остаётся до получения замены.
-    const newStream = await this._getUserMedia({
-      video: { deviceId: { exact: next.deviceId } },
-    })
-    if (this._destroyed || generation !== this._joinGeneration) {
-      for (const track of newStream.getTracks()) {
-        track.stop()
+    const current = this._localStream?.getTracks().find(track => track.kind === kind)
+    const currentId = current?.getSettings?.().deviceId
+    if (deviceId === undefined) {
+      const devices = (await this.listDevices()).filter(d => d.kind === kind + 'input' && d.deviceId)
+      if (devices.length < 2 || !this._isJoinCurrent(generation)) {
+        return
       }
+      const byId = devices.findIndex(d => d.deviceId === currentId)
+      const index = byId >= 0 ? byId : devices.findIndex(d => d.label === current?.label)
+      deviceId = devices[(index + 1) % devices.length].deviceId
+    }
 
+    if (currentId === deviceId && current?.readyState !== 'ended') {
       return
     }
-    const newTrack = newStream.getVideoTracks()[0]
-    if (!newTrack) {
-      return
-    }
-    // Переключение устройства не меняет mute, в том числе при выключении во время запроса.
-    newTrack.enabled = this._cameraEnabled
-    const oldTracks = this._localStream?.getVideoTracks() ?? []
+
+    // Явный ID может быть известен приложению до первого разрешения, когда
+    // enumerateDevices ещё скрывает список. Никогда не подменяем его default.
+    const stream = await this._getUserMedia({ [kind]: { deviceId: { exact: deviceId } } })
+    const replacement = stream.getTracks().find(t => t.kind === kind && t.readyState !== 'ended')
+    let installed = false
 
     try {
-      if (oldTracks[0] && this._session) {
-        await this._session.replaceTrack(oldTracks[0], newTrack)
+      if (!this._isJoinCurrent(generation)) {
+        return
+      }
+      if (!replacement) {
+        throw new MediaDeviceError('device_not_found')
+      }
+
+      // До завершения замены не передаём данные нового устройства. Пользователь
+      // мог нажать mute во время запроса или ожидания ответа от SFU.
+      replacement.enabled = false
+      const old = this._localStream?.getTracks().find(track => track.kind === kind)
+      if (old && this._session) {
+        await this._session.replaceTrack(old, replacement)
       } else {
-        this._session?.publish(newTrack)
+        this._session?.publish(replacement)
       }
-    } catch (error) {
-      for (const track of newStream.getTracks()) {
-        track.stop()
-      }
-
-      throw error
-    }
-
-    if (this._destroyed || generation !== this._joinGeneration) {
-      for (const track of newStream.getTracks()) {
-        track.stop()
+      if (!this._isJoinCurrent(generation)) {
+        return
       }
 
-      return
-    }
-    // Mute мог измениться, пока SFU ждал предыдущий publisher answer.
-    newTrack.enabled = this._cameraEnabled
-    if (this._localStream) {
-      for (const track of oldTracks) {
-        if (track !== oldTracks[0]) {
-          this._session?.unpublish(track)
+      this._localStream ??= new MediaStream()
+      if (old) {
+        old.removeEventListener('ended', this._onLocalEnded)
+        this._localStream.removeTrack(old)
+        old.stop()
+      }
+      replacement.enabled = kind === 'video' ? this._cameraEnabled : this._micEnabled
+      this._localStream.addTrack(replacement)
+      replacement.addEventListener('ended', this._onLocalEnded)
+      installed = true
+      this._syncMediaState()
+    } finally {
+      for (const track of stream.getTracks()) {
+        if (!installed || track !== replacement) {
+          track.stop()
         }
-        this._localStream.removeTrack(track)
-        track.removeEventListener('ended', this._onLocalEnded)
-        track.stop()
       }
-
-      this._localStream.addTrack(newTrack)
-    } else {
-      this._localStream = newStream
     }
-    newTrack.addEventListener('ended', this._onLocalEnded)
   }
 
   /**
@@ -695,7 +707,7 @@ export class Room {
     this._emit('media:state', { camera: this._cameraEnabled, mic: this._micEnabled })
   }
 
-  private async _enable(kind: 'audio' | 'video'): Promise<void> {
+  private async _enable(kind: InputKind): Promise<void> {
     if (this._destroyed) {
       return
     }
@@ -716,12 +728,38 @@ export class Room {
       return
     }
 
+    const switching = this._switching.get(kind)
+    if (switching) {
+      // Если выбор начался до первого включения, дождаться выбранного трека.
+      const enable = switching.done.then(() => {
+        if (this._captures.get(kind) !== enable) {
+          return
+        }
+        this._captures.delete(kind)
+
+        return this._enable(kind)
+      })
+      this._captures.set(kind, enable)
+
+      try {
+        await enable
+      } finally {
+        if (this._captures.get(kind) === enable) {
+          this._captures.delete(kind)
+        }
+      }
+
+      return
+    }
+
     return this._capture({ [kind]: true })
   }
 
   private _stopLocalMedia(): void {
     this._captures.clear()
-    this._switching = null
+    this._switching.clear()
+    this._devices?.removeEventListener?.('devicechange', this._onDeviceChange)
+    this._devices = undefined
     if (this._localStream) {
       for (const track of this._localStream.getTracks()) {
         track.removeEventListener('ended', this._onLocalEnded)

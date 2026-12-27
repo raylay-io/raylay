@@ -175,6 +175,51 @@ levels.on('speaking', ({ peerId, speaking }) => ui.highlight(peerId, speaking));
 levels.on('level', ({ peerId, level }) => ui.meter(peerId, level));
 ```
 
+## Choosing a microphone or camera
+
+`joinCall()` returns a session with the same input controls as `Room`. Enumerate
+devices without starting capture. A browser may hide labels or identifiers
+until the user grants access.
+
+```ts
+async function inputs() {
+  const devices = await call.listDevices();
+  return {
+    microphones: devices.filter(d => d.kind === 'audioinput' && d.deviceId),
+    cameras: devices.filter(d => d.kind === 'videoinput' && d.deviceId),
+  };
+}
+
+// Call these from the corresponding device picker or button.
+const selectMic = (id: string) => call.switchMic(id);
+const selectCamera = (id: string) => call.switchCamera(id);
+const nextMic = () => call.switchMic();
+const nextCamera = () => call.switchCamera();
+
+const refresh = () => void inputs().then(renderPickers).catch(showDeviceError);
+call.on('devicechange', refresh);
+refresh();
+// When the picker closes, detach its listener.
+call.off('devicechange', refresh);
+```
+
+An explicit selection requests that exact browser device ID. Choosing the
+current input again does nothing. Without an ID the SDK cycles through the
+visible inputs of that kind. If fewer than two have usable IDs, it keeps the
+current input. Concurrent identical selections share one request. Different
+selections for the same input run in order.
+
+Switching preserves mute. Selecting an input before first use can request
+permission and acquire a disabled track. Call `enableMic()` or `enableCamera()`
+when the user wants to transmit. If the browser denies the replacement,
+the working track stays active. When a device disappears and the browser ends
+its track, the SDK clears its enabled flag and emits `media:state`. Let the user
+pick or enable a replacement. The SDK forwards the browser's `devicechange`
+event while joined. Call `listDevices()` again to retrieve the current list.
+
+React's `useMediaRoom` exposes the same three methods. Read failures from
+`deviceError` and subscribe to `devicechange` on the returned `room`.
+
 ## Device errors
 
 Browsers throw differently named `DOMException`s for the same situation. Every

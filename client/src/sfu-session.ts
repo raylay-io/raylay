@@ -364,32 +364,44 @@ export class SfuSession {
     }
   }
 
-  /** Заменить источник медиа, сохраняя SFU producer и согласованный MID. */
+  /** Заменить источник на действующих соединениях и для будущих участников. */
   async replaceTrack(oldTrack: MediaStreamTrack, newTrack: MediaStreamTrack): Promise<void> {
     if (this._destroyed) {
       throw new Error('Session destroyed')
     }
-    if (oldTrack.kind !== newTrack.kind) {
-      throw new Error('Replacement track kind must match')
+    if (oldTrack.kind !== newTrack.kind || newTrack.readyState === 'ended') {
+      throw new Error('Invalid replacement track')
     }
-    if (this._mode === 'sfu' && this._sfuClient) {
-      await this._sfuClient.replaceTrack(oldTrack, newTrack)
-      if (this._destroyed) {
-        throw new Error('Session destroyed')
+
+    // Итератор Map видит и тех, кто присоединился во время замены. При
+    // эскалации карта очищается, а новую публикацию подхватывает SFU.
+    const changed: EdgeSession[] = []
+
+    try {
+      for (const session of this._edgeSessions.values()) {
+        await session.replaceTrack(oldTrack, newTrack)
+        changed.push(session)
       }
-      this._localStreams = this._localStreams.map(stream => {
-        const tracks = stream.getTracks()
 
-        return tracks.some(track => track.id === oldTrack.id)
-          ? new MediaStream(tracks.map(track => track.id === oldTrack.id ? newTrack : track))
-          : stream
-      })
-
-      return
+      if (this._mode === 'sfu' && this._sfuClient) {
+        await this._sfuClient.replaceTrack(oldTrack, newTrack)
+      }
+    } catch (error) {
+      // Ошибка у одного участника не должна лишить остальных рабочего трека.
+      await Promise.allSettled(changed.map(session => session.replaceTrack(newTrack, oldTrack)))
+      throw error
     }
-    // Mesh браузеров поддерживает обычный цикл снятия/добавления; SFU SDP здесь нет.
-    this.unpublish(oldTrack)
-    this.publish(newTrack)
+
+    if (this._destroyed) {
+      throw new Error('Session destroyed')
+    }
+    this._localStreams = this._localStreams.map(stream => {
+      const tracks = stream.getTracks()
+
+      return tracks.some(track => track.id === oldTrack.id)
+        ? new MediaStream(tracks.map(track => track.id === oldTrack.id ? newTrack : track))
+        : stream
+    })
   }
 
   /**

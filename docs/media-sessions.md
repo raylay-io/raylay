@@ -54,7 +54,9 @@ room.destroy();
 | `unpublish(track\|sender)` | Unpublish media |
 | `enableCamera()` / `disableCamera()` / `toggleCamera()` | Camera management |
 | `enableMic()` / `disableMic()` / `toggleMic()` | Microphone management |
-| `switchCamera()` | Switch to next video device |
+| `switchCamera(deviceId?)` | Pick a camera or cycle to the next one |
+| `switchMic(deviceId?)` | Pick a microphone or cycle to the next one |
+| `on('devicechange', cb)` | The browser reported a device list change. Refresh with `listDevices()` |
 | `listDevices()` | Enumerate media devices |
 | `sendData(data)` | Send arbitrary data to all participants |
 | `getPeers()` | List peer IDs |
