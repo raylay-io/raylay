@@ -512,39 +512,34 @@ export class SfuSession {
    * Входящие данные приходят через событие `message`.
    */
   sendData(data: unknown): void {
-    if (this._destroyed) {
+    if (this._state !== 'connected') {
+      return
+    }
+    if (this._mode === 'sfu') {
+      this._sfuClient?.sendMessage(data)
+
       return
     }
 
-    // SFU: через SfuClient
-    if (this._mode === 'sfu' && this._sfuClient) {
-      this._sfuClient.sendMessage(data)
+    const fallback: string[] = []
+
+    for (const [peerId, session] of this._edgeSessions) {
+      if (!session.sendData(data)) {
+        fallback.push(peerId)
+      }
+    }
+
+    const message: SignalingMessage = { type: 'chat', payload: data, from: this._peerId }
+    if (fallback.length === this._edgeSessions.size) {
+      // Пока прямых каналов нет, сохраняем broadcast, в том числе до первого join.
+      this._transport?.send(message)
 
       return
     }
 
-    // Mesh: через DataChannel каждой EdgeSession (если открыт)
-    if (this._mode === 'mesh') {
-      let sent = false
-
-      for (const session of this._edgeSessions.values()) {
-        if (session.sendData(data)) {
-          sent = true
-        }
-      }
-
-      if (sent) {
-        return
-      }
-    }
-
-    // Fallback на signalling-транспорт
-    if (this._transport) {
-      this._transport.send({
-        type: 'chat',
-        payload: data,
-        from: this._peerId,
-      } as unknown as SignalingMessage)
+    // Повторный broadcast продублировал бы данные у участников с открытым каналом.
+    for (const to of fallback) {
+      this._transport?.send({ ...message, to })
     }
   }
 

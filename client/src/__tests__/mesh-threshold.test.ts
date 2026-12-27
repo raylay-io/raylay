@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, spyOn, test } from 'bun:test'
 import { CallController } from '../call-controller'
+import { EdgeSession } from '../edge-session'
 import { joinCall } from '../join-call'
 import { SfuClient } from '../sfu-client'
 import { SfuSession } from '../sfu-session'
@@ -141,6 +142,30 @@ describe('meshThreshold', () => {
     }
     await expect(joinCall({ ...options, transport })).rejects.toThrow('send failed')
     expect(handlers.size).toBe(0)
+  })
+
+  test('mixed data channels use targeted fallback without duplicating direct delivery', async () => {
+    const { transport, join } = createSignaling()
+    const sent: SignalingMessage[] = []
+    transport.send = message => sent.push(message)
+    const call = await joinCall({ ...options, transport, meshThreshold: 4 })
+    const direct = spyOn(EdgeSession.prototype, 'sendData').mockReturnValueOnce(true).mockReturnValue(false)
+
+    try {
+      join('a')
+      join('b')
+      join('c')
+      call.sendData('first')
+      call.sendData('second')
+      expect(sent.filter(message => message.type === 'chat')).toEqual([
+        { type: 'chat', from: 'local', to: 'b', payload: 'first' },
+        { type: 'chat', from: 'local', to: 'c', payload: 'first' },
+        { type: 'chat', from: 'local', payload: 'second' },
+      ])
+    } finally {
+      direct.mockRestore()
+      call.leave()
+    }
   })
 
   const sfuUrl = 'wss://example.com/media'

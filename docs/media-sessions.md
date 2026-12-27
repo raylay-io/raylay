@@ -164,6 +164,10 @@ session.on('message', ({ from, data }) => {
 });
 ```
 
+When only some mesh data channels are open, `sendData` uses directed signaling
+for the remaining peers. When no direct channel is available, it sends one
+broadcast through the transport.
+
 ### SfuSession API
 
 | Method/Event | Description |
@@ -173,6 +177,7 @@ session.on('message', ({ from, data }) => {
 | `unpublish(track\|sender)` | Unpublish media |
 | `sendData(data)` | Send data (DataChannel → transport fallback) |
 | `getPeers()` | List peer IDs |
+| `getPeerMetadata(peerId)` | Read metadata supplied in a mesh join signal, if available |
 | `leave()` | Leave session |
 | `destroy()` | Full cleanup |
 | `on('track', cb)` | Incoming media track |
