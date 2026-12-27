@@ -70,6 +70,13 @@ export interface SfuPeerInfo {
 
 export type SfuSessionState = 'idle' | 'connecting' | 'connected' | 'disconnected' | 'failed'
 
+export interface ReconfiguringEvent {
+  active: boolean;
+  reason: 'escalating_to_sfu' | 'reconnecting';
+  from?: 'mesh' | 'sfu';
+  to?: 'mesh' | 'sfu';
+}
+
 export interface SfuSessionEventMap {
   track: SfuTrackEvent;
   /** Входящее сообщение (generic-данные от signalling-транспорта) */
@@ -88,6 +95,8 @@ export interface SfuSessionEventMap {
   peerconnectionstatechange: { peerId: string; state: RTCPeerConnectionState };
   /** Смена media-режима на лету: mesh → sfu при росте комнаты. */
   modechange: { from: 'mesh' | 'sfu'; to: 'mesh' | 'sfu' };
+  /** Перестройка медиа-маршрута (эскалация mesh → SFU или переподключение). */
+  reconfiguring: ReconfiguringEvent;
 }
 
 export interface SfuSessionDebugPeerInfo extends EdgeSessionDebugInfo {
@@ -127,6 +136,7 @@ export class SfuSession {
   private _iceServers: RTCIceServer[] = []
   private _sfuPeers = new Set<string>()
   private _edgeSessions = new Map<string, EdgeSession>()
+  private _disconnectTimers = new Map<string, ReturnType<typeof setTimeout>>()
   private _localStreams: MediaStream[] = []
   private _remoteTracks = new Map<string, SfuTrackEvent[]>()
   private _handlers = new Map<string, Set<(...args: unknown[]) => void>>()
@@ -263,6 +273,7 @@ export class SfuSession {
     }
 
     // Пока SFU не подтвердил вход, все участники продолжают звонок в mesh.
+    this._emit('reconfiguring', { active: true, reason: 'escalating_to_sfu', from: 'mesh', to: 'sfu' })
     const client = new SfuClient({
       url: this._sfuUrl,
       token: this._sfuToken,
@@ -278,6 +289,7 @@ export class SfuSession {
       if (this._sfuClient === client) {
         this._sfuClient = null
         client.destroy()
+        this._emit('reconfiguring', { active: false, reason: 'escalating_to_sfu', from: 'mesh', to: 'sfu' })
         this._emit('error', { reason: `sfu_escalation: ${error}` })
       }
 
@@ -296,6 +308,8 @@ export class SfuSession {
 
     for (const peerId of previousPeers) {
       if (this._state !== 'connected') {
+        this._emit('reconfiguring', { active: false, reason: 'escalating_to_sfu', from: 'mesh', to: 'sfu' })
+
         return
       }
 
@@ -306,6 +320,8 @@ export class SfuSession {
     // sfu:ready приходит до завершения connect(), поэтому читаем готовый состав.
     this._syncSfuPeers(client)
     if (this._state !== 'connected') {
+      this._emit('reconfiguring', { active: false, reason: 'escalating_to_sfu', from: 'mesh', to: 'sfu' })
+
       return
     }
 
@@ -316,6 +332,7 @@ export class SfuSession {
     }
 
     this._emit('modechange', { from: 'mesh', to: 'sfu' })
+    this._emit('reconfiguring', { active: false, reason: 'escalating_to_sfu', from: 'mesh', to: 'sfu' })
   }
 
   private _announceSfu(peerId: string): void {
@@ -328,6 +345,12 @@ export class SfuSession {
   }
 
   private _closeMesh(): void {
+    for (const timer of this._disconnectTimers.values()) {
+      clearTimeout(timer)
+    }
+
+    this._disconnectTimers.clear()
+
     for (const session of this._edgeSessions.values()) {
       session.close()
     }
@@ -778,6 +801,12 @@ export class SfuSession {
 
   /** Выход по сигналингу и закрытие WebRTC могут прийти в любом порядке. */
   private _removeMeshPeer(peerId: string, reset = false): void {
+    const timer = this._disconnectTimers.get(peerId)
+    if (timer) {
+      clearTimeout(timer)
+      this._disconnectTimers.delete(peerId)
+    }
+
     const session = this._edgeSessions.get(peerId)
     if (!session) {
       return
@@ -819,6 +848,30 @@ export class SfuSession {
     // Пробрасываем per-peer connection state
     session.on('connectionstatechange', (state) => {
       this._emit('peerconnectionstatechange', { peerId, state })
+
+      if (state === 'connected') {
+        const timer = this._disconnectTimers.get(peerId)
+        if (timer) {
+          clearTimeout(timer)
+          this._disconnectTimers.delete(peerId)
+        }
+
+        return
+      }
+
+      if (state === 'disconnected' && this._edgeSessions.get(peerId) === session) {
+        if (!this._disconnectTimers.has(peerId)) {
+          const timer = setTimeout(() => {
+            this._disconnectTimers.delete(peerId)
+            if (this._edgeSessions.get(peerId) === session && session.connectionState === 'disconnected') {
+              this._removeMeshPeer(peerId)
+            }
+          }, 5000)
+          this._disconnectTimers.set(peerId, timer)
+        }
+
+        return
+      }
 
       if ((state === 'failed' || state === 'closed') && this._edgeSessions.get(peerId) === session) {
         this._removeMeshPeer(peerId)

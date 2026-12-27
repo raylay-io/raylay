@@ -339,4 +339,101 @@ describe('local capture', () => {
     expect(tracks).toHaveLength(2)
     expect(tracks[1].readyState).toBe('ended')
   })
+
+  test('mobile single-camera release-and-retry jumps front to back across multiple lenses', async () => {
+    const mobileDevices = [
+      { deviceId: 'f1', kind: 'videoinput', label: 'camera2 1, facing front' },
+      { deviceId: 'f2', kind: 'videoinput', label: 'camera2 3, facing front' },
+      { deviceId: 'b1', kind: 'videoinput', label: 'camera2 0, facing back' },
+      { deviceId: 'b2', kind: 'videoinput', label: 'camera2 2, facing back' },
+    ]
+    const liveCameras = new Set<Track>()
+    replace('navigator', {
+      userAgent: 'Mozilla/5.0 (Linux; Android 15) AppleWebKit/537.36 Chrome/130.0.0.0 Mobile Safari/537.36',
+      mediaDevices: Object.assign(devices, {
+        enumerateDevices: async () => mobileDevices,
+        getUserMedia: async ({ video }: MediaStreamConstraints) => {
+          if (liveCameras.size > 0) {
+            throw new DOMException('Hardware camera busy', 'NotReadableError')
+          }
+          const id = typeof video === 'object' ? String((video.deviceId as ConstrainDOMStringParameters)?.exact ?? 'f1') : 'f1'
+          const info = mobileDevices.find(d => d.deviceId === id) ?? mobileDevices[0]
+          const track = new Track('video', info.deviceId)
+          track.label = info.label
+          track.getSettings = () => ({
+            deviceId: info.deviceId,
+            facingMode: info.label.includes('back') ? 'environment' : 'user',
+          }) as MediaTrackSettings
+          const baseStop = track.stop.bind(track)
+          track.stop = () => {
+            liveCameras.delete(track)
+            baseStop()
+          }
+          liveCameras.add(track)
+          tracks.push(track)
+
+          return new Stream([track])
+        },
+      }),
+    })
+
+    call = await joinCall({ ...options, camera: true })
+    expect(call.localStream?.getVideoTracks()[0]?.getSettings().deviceId).toBe('f1')
+
+    // Одно переключение переходит сразу на заднюю камеру (освободив фронтальную).
+    await call.switchCamera()
+    expect(call.localStream?.getVideoTracks()[0]?.getSettings().deviceId).toBe('b1')
+    expect(tracks[0].readyState).toBe('ended')
+
+    // Повторное переключение возвращает на фронтальную.
+    await call.switchCamera()
+    expect(call.localStream?.getVideoTracks()[0]?.getSettings().deviceId).toBe('f1')
+  })
+
+  test('mobile camera falls back to facingMode when exact deviceId fails after release', async () => {
+    const mobileDevices = [
+      { deviceId: 'f1', kind: 'videoinput', label: 'camera2 1, facing front' },
+      { deviceId: 'b1', kind: 'videoinput', label: 'camera2 0, facing back' },
+    ]
+    const liveCameras = new Set<Track>()
+    replace('navigator', {
+      userAgent: 'Mozilla/5.0 (Linux; Android 15) AppleWebKit/537.36 Chrome/130.0.0.0 Mobile Safari/537.36',
+      mediaDevices: Object.assign(devices, {
+        enumerateDevices: async () => mobileDevices,
+        getUserMedia: async ({ video }: MediaStreamConstraints) => {
+          if (liveCameras.size > 0) {
+            throw new DOMException('Hardware camera busy', 'NotReadableError')
+          }
+          const constraints = typeof video === 'object' ? video : {}
+          const exactId = (constraints.deviceId as ConstrainDOMStringParameters | undefined)?.exact
+          const exactFacing = (constraints.facingMode as ConstrainDOMStringParameters | undefined)?.exact
+          if (exactId === 'b1') {
+            throw new DOMException('Could not start video source', 'NotReadableError')
+          }
+          const isBack = exactFacing === 'environment'
+          const info = isBack ? mobileDevices[1] : mobileDevices[0]
+          const track = new Track('video', info.deviceId)
+          track.label = info.label
+          track.getSettings = () => ({
+            deviceId: info.deviceId,
+            facingMode: isBack ? 'environment' : 'user',
+          }) as MediaTrackSettings
+          const baseStop = track.stop.bind(track)
+          track.stop = () => {
+            liveCameras.delete(track)
+            baseStop()
+          }
+          liveCameras.add(track)
+          tracks.push(track)
+
+          return new Stream([track])
+        },
+      }),
+    })
+
+    call = await joinCall({ ...options, camera: true })
+    expect(call.localStream?.getVideoTracks()[0]?.getSettings().deviceId).toBe('f1')
+    await call.switchCamera()
+    expect(call.localStream?.getVideoTracks()[0]?.getSettings().deviceId).toBe('b1')
+  })
 })

@@ -60,6 +60,8 @@ room.destroy();
 | `listDevices()` | Enumerate media devices |
 | `sendData(data)` | Send arbitrary data to all participants |
 | `getPeers()` | List peer IDs |
+| `getStats(peerId?)` | Raw WebRTC `RTCStatsReport` (or per-peer map in SFU mode) |
+| `getMediaStats()` | Structured telemetry snapshot (`quality`, `txKbps`, `rxKbps`, `lossPct`, `jitterMs`, per-peer `fps` and `quality`) |
 | `cameraEnabled` / `micEnabled` | Getters for local device state |
 | `on('peer.joined', cb)` | Peer joined (now includes `metadata`) |
 | `on('peer.left', cb)` | Peer left |
@@ -69,6 +71,8 @@ room.destroy();
 | `on('track', cb)` | Incoming media track |
 | `on('data', cb)` | Incoming data (generic) |
 | `on('media:state', cb)` | Local camera/mic state change |
+| `on('modechange', cb)` | Media path switched (`mesh` → `sfu`) |
+| `on('reconfiguring', cb)` | Media route transition started/finished (`{ active, reason, from, to }`) |
 | `on('roomempty', cb)` | Last participant left — room is empty |
 | `on('statechange', cb)` | Room state change |
 | `on('error', cb)` | Error event |

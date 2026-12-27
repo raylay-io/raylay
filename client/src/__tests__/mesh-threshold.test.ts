@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, spyOn, test } from 'bun:test'
 import { CallController } from '../call-controller'
 import { EdgeSession } from '../edge-session'
 import { joinCall } from '../join-call'
+import { Room } from '../room'
 import { SfuClient } from '../sfu-client'
 import { SfuSession } from '../sfu-session'
 import type { SignalingMessage, TransportAdapter } from '../transport-adapter'
@@ -391,6 +392,58 @@ describe('meshThreshold', () => {
     } finally {
       connect.mockRestore()
       session.destroy()
+    }
+  })
+
+  test('reconfiguring event wraps SFU escalation on success and resets on failure', async () => {
+    const { transport, join, emit } = createSignaling()
+    const reconfig: Array<{ active: boolean; reason: string }> = []
+    const session = await SfuSession.start({ peerId: 'local', transport, url: sfuUrl })
+    session.on('reconfiguring', event => reconfig.push({ active: event.active, reason: event.reason }))
+    const connect = spyOn(SfuClient.prototype, 'connect')
+      .mockRejectedValueOnce(new Error('sfu offline'))
+      .mockResolvedValueOnce(undefined)
+
+    try {
+      join('a')
+      join('b')
+      await Promise.resolve()
+      expect(reconfig).toEqual([
+        { active: true, reason: 'escalating_to_sfu' },
+        { active: false, reason: 'escalating_to_sfu' },
+      ])
+
+      reconfig.length = 0
+      emit({ type: 'mode', from: 'a', payload: { media: 'sfu' } })
+      await Promise.resolve()
+      expect(reconfig).toEqual([
+        { active: true, reason: 'escalating_to_sfu' },
+        { active: false, reason: 'escalating_to_sfu' },
+      ])
+    } finally {
+      connect.mockRestore()
+      session.destroy()
+    }
+  })
+
+  test('Room.join replays initial mesh peers from synchronous signaling', async () => {
+    const joined: string[] = []
+    const transport: TransportAdapter = {
+      onMessage(handler, replayPeers = true) {
+        if (replayPeers) {
+          handler({ type: 'join', from: 'host-peer', payload: { peerId: 'host-peer' } })
+        }
+      },
+      send() {},
+    }
+    const room = new Room({ peerId: 'guest', transport, mode: 'mesh' })
+    room.on('peer.joined', ({ peerId }) => joined.push(peerId))
+
+    try {
+      await room.join()
+      expect(joined).toEqual(['host-peer'])
+    } finally {
+      room.destroy()
     }
   })
 })

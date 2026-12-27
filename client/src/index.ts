@@ -49,6 +49,7 @@ export type {
   SfuSessionState,
   SfuSessionEventMap,
   SfuSessionDebugInfo,
+  ReconfiguringEvent,
   SfuSessionDebugPeerInfo,
 } from './sfu-session.js'
 export { TypedEmitter } from './emitter.js'
@@ -56,6 +57,13 @@ export { RoomEventBus } from './room-event-bus.js'
 export type { RoomConnectionEventMap } from './room-event-bus.js'
 export { Room } from './room.js'
 export type { RoomOptions, RoomEventMap } from './room.js'
+export { MediaStatsCollector, computeConnectionQuality } from './media-stats.js'
+export type {
+  ConnectionQuality,
+  PeerMediaStats,
+  OutboundMediaStats,
+  MediaStatsSnapshot,
+} from './media-stats.js'
 export type { RoomConnection, UseRoomConnectionOptions } from './use-room-connection.js'
 export type {
   RaylayClientOptions,

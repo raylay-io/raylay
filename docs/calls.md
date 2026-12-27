@@ -220,6 +220,35 @@ event while joined. Call `listDevices()` again to retrieve the current list.
 React's `useMediaRoom` exposes the same three methods. Read failures from
 `deviceError` and subscribe to `devicechange` on the returned `room`.
 
+On mobile devices with single-camera hardware and multiple lenses, calling
+`switchCamera()` without an ID jumps directly between front and back cameras,
+releasing the active camera first when required by the platform.
+
+## Connection quality & media stats
+
+Call `await call.getMediaStats()` (or `await room.getMediaStats()`) on an
+interval to render signal bars, FPS, bitrate, packet loss, or jitter without
+parsing raw `RTCStatsReport` objects. It works identically in mesh and SFU
+modes and computes bitrate and loss deltas between calls automatically.
+
+```ts
+const stats = await call.getMediaStats();
+// stats.quality: 'excellent' | 'good' | 'fair' | 'poor' | 'unknown'
+// stats.txKbps, stats.rxKbps, stats.lossPct, stats.jitterMs, stats.candidateType
+for (const [peerId, peer] of Object.entries(stats.peers)) {
+  ui.renderQualityBadge(peerId, peer.quality, peer.fps, peer.rxKbps);
+}
+```
+
+When a call in `auto` mode switches from mesh to SFU, subscribe to
+`reconfiguring` to keep the UI calm while media routes rebuild:
+
+```ts
+call.on('reconfiguring', ({ active, from, to }) => {
+  ui.setBanner(active ? `Reconfiguring media (${from} → ${to})…` : null);
+});
+```
+
 ## Device errors
 
 Browsers throw differently named `DOMException`s for the same situation. Every

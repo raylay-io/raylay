@@ -63,6 +63,9 @@ While the call is active, use `await call.listDevices()` to build input pickers.
 Pass an `audioinput` device ID to `call.switchMic(deviceId)` or a `videoinput`
 ID to `call.switchCamera(deviceId)`. Omit the ID to cycle through available
 inputs. Both methods preserve mute. Refresh the list on `devicechange`.
+Use `await call.getMediaStats()` to read bitrate, FPS, packet loss, jitter, and
+overall/per-peer connection quality (`excellent | good | fair | poor | unknown`),
+and listen to `reconfiguring` while `auto` mode transitions from mesh to SFU.
 
 ### 3. Pair two devices without a server (`EdgeSession`)
 

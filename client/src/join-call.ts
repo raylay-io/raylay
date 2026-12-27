@@ -12,6 +12,7 @@ import { TypedEmitter } from './emitter.js'
 import { RaylayClient } from './client.js'
 import { WsAdapter, type TransportAdapter } from './transport-adapter.js'
 import { Room, type RoomEventMap } from './room.js'
+import type { MediaStatsSnapshot } from './media-stats.js'
 import { createAudioSink, type AudioSink } from './audio-sink.js'
 import { createAudioLevelMonitor, type AudioLevelMonitor } from './audio-level.js'
 import {
@@ -248,6 +249,7 @@ export class CallSession extends TypedEmitter<CallSessionEventMap> {
     forward('data')
     forward('statechange')
     forward('modechange')
+    forward('reconfiguring')
     forward('error')
     forward('roomempty')
     forward('media:state')
@@ -322,6 +324,11 @@ export class CallSession extends TypedEmitter<CallSessionEventMap> {
     if (this._sink) {
       await this._sink.resume()
     }
+  }
+
+  /** Готовый срез телеметрии и качества звонка (битрейт, FPS, потери, jitter, quality). */
+  getMediaStats(): Promise<MediaStatsSnapshot> {
+    return this.room.getMediaStats()
   }
 
   /** Покинуть звонок и освободить все созданные ресурсы. */

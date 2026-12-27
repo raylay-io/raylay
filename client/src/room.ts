@@ -24,9 +24,11 @@ import type {
   SfuPeerInfo,
   SfuSessionState,
   SfuSessionDebugInfo,
+  ReconfiguringEvent,
 } from './sfu-session.js'
 import type { TransportAdapter } from './transport-adapter.js'
 import { MediaDeviceError, isMediaCaptureSupported, normalizeMediaError } from './media-errors.js'
+import { MediaStatsCollector, type MediaStatsSnapshot } from './media-stats.js'
 import { resolveIceServers, type IceServerSource } from './ice-servers.js'
 
 // ─── Room Options ────────────────────────────────────────────────────────────
@@ -87,6 +89,8 @@ export interface RoomEventMap {
   'statechange': { from: SfuSessionState; to: SfuSessionState };
   /** Смена media-режима mesh → sfu при росте комнаты. */
   'modechange': { from: 'mesh' | 'sfu'; to: 'mesh' | 'sfu' };
+  /** Перестройка медиа-маршрута (эскалация mesh → SFU или переподключение). */
+  'reconfiguring': ReconfiguringEvent;
   'error': { reason: string };
   /** Комната опустела */
   'roomempty': void;
@@ -97,6 +101,7 @@ export interface RoomEventMap {
 
 export class Room {
   private _session: SfuSession | null = null
+  private _statsCollector = new MediaStatsCollector()
   private _opts: {
     roomId: string;
     peerId: string;
@@ -329,6 +334,7 @@ export class Room {
     this._joined = false
     this._session?.destroy()
     this._session = null
+    this._statsCollector.reset()
     this._stopLocalMedia()
   }
 
@@ -347,6 +353,7 @@ export class Room {
     this._joined = false
 
     this._stopLocalMedia()
+    this._statsCollector.reset()
     this._session?.destroy()
     this._session = null
     this._handlers.clear()
@@ -470,12 +477,102 @@ export class Room {
     }
   }
 
+  private _inferCameraFacing(label?: string, facingMode?: string): 'user' | 'environment' | null {
+    if (facingMode === 'user' || facingMode === 'environment') {
+      return facingMode
+    }
+    if (!label) {
+      return null
+    }
+    const lower = label.toLowerCase()
+    if (/\b(front|user|facetime|selfie)\b/.test(lower)) {
+      return 'user'
+    }
+    if (/\b(back|rear|environment)\b/.test(lower)) {
+      return 'environment'
+    }
+
+    return null
+  }
+
+  private _isSingleCameraDevice(current?: MediaStreamTrack): boolean {
+    const facing = current?.getSettings?.().facingMode
+    if (facing === 'user' || facing === 'environment') {
+      return true
+    }
+    if (typeof navigator !== 'undefined' && /android|iphone|ipad|ipod|mobile/i.test(navigator.userAgent || '')) {
+      return true
+    }
+
+    return false
+  }
+
+  private async _captureAfterRelease(
+    constraints: MediaStreamConstraints,
+    generation: number,
+    fallbackConstraints?: MediaStreamConstraints,
+  ): Promise<MediaStream> {
+    // На Android Camera2 аппаратная камера освобождается асинхронно после track.stop().
+    const delays = [150, 350]
+    let lastError: unknown
+
+    for (const delayMs of delays) {
+      await new Promise(resolve => setTimeout(resolve, delayMs))
+      if (!this._isJoinCurrent(generation)) {
+        throw new MediaDeviceError('aborted')
+      }
+
+      try {
+        return await this._getUserMedia(constraints)
+      } catch (error) {
+        lastError = error
+        const code = normalizeMediaError(error).code
+        if (code !== 'device_in_use' && code !== 'aborted') {
+          break
+        }
+      }
+    }
+
+    if (fallbackConstraints && this._isJoinCurrent(generation)) {
+      try {
+        return await this._getUserMedia(fallbackConstraints)
+      } catch (error) {
+        lastError = error
+      }
+    }
+
+    throw lastError
+  }
+
+  private _pickOppositeCamera(
+    devices: MediaDeviceInfo[],
+    currentId: string | undefined,
+    targetFacing: 'user' | 'environment',
+  ): MediaDeviceInfo | undefined {
+    const candidates = devices.filter(
+      d => d.deviceId !== currentId && this._inferCameraFacing(d.label) === targetFacing,
+    )
+    if (candidates.length <= 1) {
+      return candidates[0]
+    }
+    // На Android основные линзы обычно имеют минимальный индекс (camera2 0 back, camera2 1 front).
+    const cameraIndex = (label: string): number => {
+      const match = label.match(/\bcamera2?\s+(\d+)\b/i)
+
+      return match ? Number(match[1]) : Number.MAX_SAFE_INTEGER
+    }
+
+    return [...candidates].sort((a, b) => cameraIndex(a.label) - cameraIndex(b.label))[0]
+  }
+
   private async _replaceInput(kind: InputKind, deviceId: string | undefined, generation: number): Promise<void> {
     if (!this._isJoinCurrent(generation)) {
       return
     }
     const current = this._localStream?.getTracks().find(track => track.kind === kind)
     const currentId = current?.getSettings?.().deviceId
+    let targetFacing: 'user' | 'environment' | null = null
+    const explicitDevice = deviceId !== undefined
     if (deviceId === undefined) {
       const devices = (await this.listDevices()).filter(d => d.kind === kind + 'input' && d.deviceId)
       if (devices.length < 2 || !this._isJoinCurrent(generation)) {
@@ -483,7 +580,21 @@ export class Room {
       }
       const byId = devices.findIndex(d => d.deviceId === currentId)
       const index = byId >= 0 ? byId : devices.findIndex(d => d.label === current?.label)
-      deviceId = devices[(index + 1) % devices.length].deviceId
+
+      if (kind === 'video') {
+        const currentFacing = this._inferCameraFacing(current?.label, current?.getSettings?.().facingMode)
+        if (currentFacing) {
+          targetFacing = currentFacing === 'user' ? 'environment' : 'user'
+          const opposite = this._pickOppositeCamera(devices, currentId, targetFacing)
+          if (opposite) {
+            deviceId = opposite.deviceId
+          }
+        }
+      }
+
+      if (deviceId === undefined) {
+        deviceId = devices[(index + 1) % devices.length].deviceId
+      }
     }
 
     if (currentId === deviceId && current?.readyState !== 'ended') {
@@ -492,7 +603,75 @@ export class Room {
 
     // Явный ID может быть известен приложению до первого разрешения, когда
     // enumerateDevices ещё скрывает список. Никогда не подменяем его default.
-    const stream = await this._getUserMedia({ [kind]: { deviceId: { exact: deviceId } } })
+    let stream: MediaStream
+    let releasedOld: MediaStreamTrack | null = null
+
+    try {
+      stream = await this._getUserMedia({ [kind]: { deviceId: { exact: deviceId } } })
+    } catch (error) {
+      const normalized = normalizeMediaError(error)
+      // На смартфонах Camera HAL не позволяет держать открытыми две камеры одновременно.
+      // Если захват новой камеры упал из-за занятости, освобождаем текущую, ждём
+      // освобождения сенсора и повторяем.
+      if (
+        kind === 'video' &&
+        current &&
+        current.readyState !== 'ended' &&
+        (normalized.code === 'device_in_use' || normalized.code === 'aborted') &&
+        this._isSingleCameraDevice(current)
+      ) {
+        current.removeEventListener('ended', this._onLocalEnded)
+        this._localStream?.removeTrack(current)
+        current.stop()
+        releasedOld = current
+
+        const primaryConstraints: MediaStreamConstraints = { video: { deviceId: { exact: deviceId } } }
+        const fallbackConstraints: MediaStreamConstraints | undefined = !explicitDevice && targetFacing
+          ? { video: { facingMode: { exact: targetFacing } } }
+          : undefined
+
+        try {
+          stream = await this._captureAfterRelease(primaryConstraints, generation, fallbackConstraints)
+        } catch (retryError) {
+          // Если целевая камера не открылась — пытаемся вернуть прежнюю.
+          if (currentId && this._isJoinCurrent(generation)) {
+            let fallback: MediaStream | null = null
+            let restored: MediaStreamTrack | undefined
+            let restoredInstalled = false
+
+            try {
+              fallback = await this._captureAfterRelease({ video: { deviceId: { exact: currentId } } }, generation)
+              restored = fallback.getTracks().find(t => t.kind === 'video' && t.readyState !== 'ended')
+              if (restored && this._isJoinCurrent(generation)) {
+                if (this._session) {
+                  await this._session.replaceTrack(current, restored).catch(() => {})
+                }
+                if (this._isJoinCurrent(generation)) {
+                  this._localStream ??= new MediaStream()
+                  restored.enabled = this._cameraEnabled
+                  this._localStream.addTrack(restored)
+                  restored.addEventListener('ended', this._onLocalEnded)
+                  restoredInstalled = true
+                  this._syncMediaState()
+                }
+              }
+            } catch { /* ignore fallback capture failure */ } finally {
+              if (fallback) {
+                for (const track of fallback.getTracks()) {
+                  if (!restoredInstalled || track !== restored) {
+                    track.stop()
+                  }
+                }
+              }
+            }
+          }
+          throw retryError
+        }
+      } else {
+        throw error
+      }
+    }
+
     const replacement = stream.getTracks().find(t => t.kind === kind && t.readyState !== 'ended')
     let installed = false
 
@@ -507,7 +686,7 @@ export class Room {
       // До завершения замены не передаём данные нового устройства. Пользователь
       // мог нажать mute во время запроса или ожидания ответа от SFU.
       replacement.enabled = false
-      const old = this._localStream?.getTracks().find(track => track.kind === kind)
+      const old = releasedOld ?? this._localStream?.getTracks().find(track => track.kind === kind)
       if (old && this._session) {
         await this._session.replaceTrack(old, replacement)
       } else {
@@ -518,7 +697,7 @@ export class Room {
       }
 
       this._localStream ??= new MediaStream()
-      if (old) {
+      if (old && old !== releasedOld) {
         old.removeEventListener('ended', this._onLocalEnded)
         this._localStream.removeTrack(old)
         old.stop()
@@ -571,10 +750,22 @@ export class Room {
   }
 
   /**
-   * Получить статистику mesh-соединений или null, если stats недоступны.
+   * Получить статистику mesh/SFU-соединений (сырой RTCStatsReport) или null.
    */
   getStats(peerId?: string): Promise<unknown> {
     return this._session?.getStats(peerId) ?? Promise.resolve(null)
+  }
+
+  /**
+   * Получить готовый срез телеметрии и качества звонка (битрейт, FPS, потери, jitter, quality).
+   */
+  async getMediaStats(): Promise<MediaStatsSnapshot> {
+    const raw = await this.getStats()
+
+    return this._statsCollector.collect(raw, {
+      mode: this._session?.mode ?? null,
+      peers: this.getPeers(),
+    })
   }
 
   /**
@@ -782,6 +973,7 @@ export class Room {
     session.on('message', (data) => this._emit('data', data))
     session.on('statechange', (data) => this._emit('statechange', data))
     session.on('modechange', (data) => this._emit('modechange', data))
+    session.on('reconfiguring', (data) => this._emit('reconfiguring', data))
     session.on('error', (data) => this._emit('error', data))
     session.on('roomempty', () => this._emit('roomempty', undefined as never))
 

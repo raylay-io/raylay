@@ -10,13 +10,16 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 - Select microphones and cameras by device ID or cycle through inputs in `joinCall`, `Room` and React's `useMediaRoom`. Sessions and rooms forward the browser's `devicechange` event.
 - Configure `meshThreshold` for larger direct calls or a different handoff point to the SFU. The default remains three participants including the local user.
+- Query structured call telemetry and connection quality via `getMediaStats()` on `Room` and `joinCall` (`MediaStatsSnapshot`, `PeerMediaStats`, `ConnectionQuality`: `excellent | good | fair | poor | unknown`, bitrate, FPS, packet loss, jitter, and candidate type) in both mesh and SFU modes.
+- Subscribe to the `reconfiguring` event on `SfuSession`, `Room`, and `joinCall` to display transition UI while a call escalates from mesh to SFU.
 
 ### Fixed
 
 - Preserve mute and active inputs when switching devices, release disconnected tracks and discard late capture results after cancellation.
+- Switch cameras reliably on mobile single-camera hardware (release-and-retry with HAL settle backoff, direct front ↔ back jump across multi-lens devices, and `facingMode` fallback).
 - Replace active RTP tracks in mesh and SFU, retaining the selected inputs for late joiners.
-- Restore mesh calls after signaling reconnects, handle simultaneous negotiation and propagate the active SFU mode to late joiners.
-- Route SFU ICE candidates to the negotiated transport and gather candidates once for bundled audio and video.
+- Restore mesh calls after signaling reconnects, handle simultaneous negotiation, propagate the active SFU mode to late joiners, and clean up stalled `disconnected` mesh peers after a 5-second grace period.
+- Clone forwarded RTP packets per subscriber in `@raylay-io/sfu`, preserve keyframe bursts without packet-dropping pacing, enable standard trickle ICE (`iceGatheringCompletion: 'standard'`), batch `sfu:track-published` subscriptions, route SFU ICE candidates to the negotiated transport, and gather candidates once for bundled audio and video.
 
 ## [0.1.0] — 2026-12-26
 
