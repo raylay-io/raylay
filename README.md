@@ -185,9 +185,11 @@ raylay/
 
 ## Documentation
 
-- [What is Raylay](./docs/overview.md) · [Core concepts](./docs/concepts.md) · [Use cases](./docs/use-cases.md)
-- [Quickstart](./docs/getting-started.md) · [Client SDK](./docs/client-sdk.md) · [Calls](./docs/calls.md) · [Edge & QR](./docs/edge.md)
-- [HTTP API](./docs/http-api.md) · [WebSocket API](./docs/websocket-api.md) · [Deployment](./docs/deployment.md) · [Security](./docs/security.md)
+[Read the documentation](https://raylay.justanorange.net/).
+
+- [What is Raylay](https://raylay.justanorange.net/overview.html) · [Core concepts](https://raylay.justanorange.net/concepts.html) · [Use cases](https://raylay.justanorange.net/use-cases.html)
+- [Quickstart](https://raylay.justanorange.net/getting-started.html) · [Client SDK](https://raylay.justanorange.net/client-sdk.html) · [Calls](https://raylay.justanorange.net/calls.html) · [Edge & QR](https://raylay.justanorange.net/edge.html)
+- [HTTP API](https://raylay.justanorange.net/http-api.html) · [WebSocket API](https://raylay.justanorange.net/websocket-api.html) · [Deployment](https://raylay.justanorange.net/deployment.html) · [Security](https://raylay.justanorange.net/security.html)
 - Full map: [`docs/README.md`](./docs/README.md)
 
 ## Local checks
